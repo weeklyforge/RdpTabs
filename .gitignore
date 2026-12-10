@@ -1,0 +1,5 @@
+# build output (RdpTabs.exe), runtime log (rdptabs.log) and ad-hoc screenshots
+bin/
+*.log
+*.user
+.vs/
