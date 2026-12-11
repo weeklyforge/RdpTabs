@@ -630,9 +630,14 @@ namespace RdpTabs
             try
             {
                 _fullscreen = false;
+                // bring every parked session back to its tab (they all live in
+                // the fullscreen panel while fullscreen)
+                foreach (KeyValuePair<TabPage, Session> kv in _sessions)
+                {
+                    if (kv.Value.Rdp.Parent == _fsPanel) ReturnToTab(kv.Value);
+                }
                 if (_fsSession != null && _sessions.ContainsValue(_fsSession))
                 {
-                    ReturnToTab(_fsSession);
                     _tabs.SelectedTab = _fsSession.Page;
                 }
                 _fsSession = null;
@@ -655,6 +660,8 @@ namespace RdpTabs
                 _fsPanel.Controls.Add(s.Rdp);   // re-parent: same trick native mstsc uses
                 s.Rdp.Dock = DockStyle.Fill;
             }
+            s.Rdp.Visible = true;
+            s.Rdp.BringToFront();
             s.Rdp.Focus();
             RefreshBarChips(true);
         }
@@ -663,6 +670,7 @@ namespace RdpTabs
         {
             s.Page.Controls.Add(s.Rdp);
             s.Rdp.Dock = DockStyle.Fill;
+            s.Rdp.Visible = true;
         }
 
         private void SwitchFullscreenTo(string name)
@@ -671,8 +679,12 @@ namespace RdpTabs
             {
                 if (Convert.ToString(kv.Key.Tag) != name) continue;
                 Session s = kv.Value;
+                // Park the previous session INSIDE the fullscreen panel (hidden):
+                // its remote keeps the fullscreen resolution, so switching back
+                // needs no resize at all. Re-parenting to the tab page would ask
+                // the server to shrink and then re-grow on every switch.
                 if (_fsSession != null && _fsSession != s && _sessions.ContainsValue(_fsSession))
-                    ReturnToTab(_fsSession);
+                    _fsSession.Rdp.Visible = false;
                 _fsSession = s;
                 MoveToFullscreen(s);
                 return;
