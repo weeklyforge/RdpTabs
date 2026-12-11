@@ -326,14 +326,47 @@ namespace RdpTabs
                     ProtectedPassword = string.IsNullOrEmpty(password) ? null : Encrypt(password)
                 });
                 if (list.Count > 20) list.RemoveRange(20, list.Count - 20);
-                using (var w = new StreamWriter(StorePath, false))
-                    foreach (Entry e in list)
-                        w.WriteLine(e.Server + "\t" + e.User + "\t" + e.Last.Ticks
-                            + (e.ProtectedPassword == null ? "" : "\t" + e.ProtectedPassword));
+                WriteAll(list);
             }
             catch (Exception ex)
             {
                 Log.W("history save failed: " + ex.Message);
+            }
+        }
+
+        private static void WriteAll(List<Entry> list)
+        {
+            using (var w = new StreamWriter(StorePath, false))
+                foreach (Entry e in list)
+                    w.WriteLine(e.Server + "\t" + e.User + "\t" + e.Last.Ticks
+                        + (e.ProtectedPassword == null ? "" : "\t" + e.ProtectedPassword));
+        }
+
+        public static bool Remove(string server)
+        {
+            try
+            {
+                var list = Load();
+                int removed = list.RemoveAll(delegate(Entry e)
+                {
+                    return string.Equals(e.Server, server, StringComparison.OrdinalIgnoreCase);
+                });
+                if (removed > 0) WriteAll(list);
+                return removed > 0;
+            }
+            catch (Exception ex)
+            {
+                Log.W("history remove failed: " + ex.Message);
+                return false;
+            }
+        }
+
+        public static void Clear()
+        {
+            try { WriteAll(new List<Entry>()); }
+            catch (Exception ex)
+            {
+                Log.W("history clear failed: " + ex.Message);
             }
         }
 
@@ -773,6 +806,23 @@ namespace RdpTabs
             _historyList.Columns.Add("User", 180);
             _historyList.Columns.Add("Last connected", 160);
             _historyList.ItemActivate += delegate { OpenSelectedHistory(); };
+            _historyList.KeyDown += delegate(object s, KeyEventArgs e)
+            {
+                if (e.KeyCode == Keys.Delete) DeleteSelectedHistory();
+            };
+            _historyList.MouseClick += delegate(object s, MouseEventArgs e)
+            {
+                if (e.Button != MouseButtons.Right) return;
+                ListViewItem hit = _historyList.HitTest(e.Location).Item;
+                if (hit != null) hit.Selected = true;   // right-click selects, then menu acts on it
+            };
+            var historyMenu = new ContextMenuStrip();
+            historyMenu.Items.Add("Connect", null, delegate { OpenSelectedHistory(); });
+            historyMenu.Items.Add("Edit...", null, delegate { EditSelectedHistory(); });
+            historyMenu.Items.Add("Delete", null, delegate { DeleteSelectedHistory(); });
+            historyMenu.Items.Add(new ToolStripSeparator());
+            historyMenu.Items.Add("Clear all", null, delegate { ClearAllHistory(); });
+            _historyList.ContextMenuStrip = historyMenu;
             _noHistory = new Label
             {
                 Text = "No recent connections. Use \"New connection\" to get started.",
@@ -1264,6 +1314,37 @@ namespace RdpTabs
                 it.SubItems.Add(e.Last.ToString("yyyy-MM-dd HH:mm"));
                 _historyList.Items.Add(it);
             }
+        }
+
+        private void EditSelectedHistory()
+        {
+            if (_historyList.SelectedItems.Count == 0) return;
+            var e = _historyList.SelectedItems[0].Tag as HistoryStore.Entry;
+            if (e == null) return;
+            OpenConnect(e.Server, e.User, HistoryStore.Decrypt(e.ProtectedPassword));
+        }
+
+        private void DeleteSelectedHistory()
+        {
+            if (_historyList.SelectedItems.Count == 0) return;
+            var e = _historyList.SelectedItems[0].Tag as HistoryStore.Entry;
+            if (e == null) return;
+            DialogResult r = MessageBox.Show(this,
+                "Delete the history entry for \"" + e.Server + "\"? (saved password included)",
+                "Confirm delete", MessageBoxButtons.YesNo, MessageBoxIcon.Question);
+            if (r != DialogResult.Yes) return;
+            HistoryStore.Remove(e.Server);
+            RefreshStartPage();
+        }
+
+        private void ClearAllHistory()
+        {
+            DialogResult r = MessageBox.Show(this,
+                "Clear ALL history entries? (saved passwords included)",
+                "Confirm clear", MessageBoxButtons.YesNo, MessageBoxIcon.Warning);
+            if (r != DialogResult.Yes) return;
+            HistoryStore.Clear();
+            RefreshStartPage();
         }
 
         private static void TrySet(Action a, string name)
