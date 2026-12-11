@@ -357,8 +357,22 @@ namespace RdpTabs
         private void UpdateSlide()
         {
             if (Parent == null || !Visible || _dragging) return;
-            bool over = RectangleToScreen(new Rectangle(0, 0, Width, Height)).Contains(Cursor.Position);
-            int target = !_autoHide ? 2 : (over ? 2 : -(Height - 12));
+            Rectangle r = RectangleToScreen(new Rectangle(0, 0, Width, Height));
+            bool over = r.Contains(Cursor.Position);
+            int target;
+            if (!_autoHide)
+            {
+                target = 0;   // flush with the top edge, like native
+            }
+            else
+            {
+                // hysteresis: a cursor parked on the very top pixel row is outside
+                // the revealed bar but inside the hidden sliver — without the band
+                // it flickers hide/show forever
+                if (Top >= 0) r.Inflate(2, 6);
+                over = r.Contains(Cursor.Position);
+                target = over ? 0 : -(Height - 12);
+            }
             if (Top != target) Top = target;
         }
 
