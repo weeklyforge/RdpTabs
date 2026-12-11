@@ -14,13 +14,17 @@
 
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.Drawing;
 using System.Drawing.Drawing2D;
 using System.Drawing.Imaging;
 using System.IO;
+using System.Net;
+using System.Reflection;
 using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text;
+using System.Text.RegularExpressions;
 using System.Windows.Forms;
 
 namespace RdpTabs
@@ -1006,8 +1010,9 @@ namespace RdpTabs
         {
             _autoServer = (args != null && args.Length > 0) ? args[0] : null;
 
-            Text = "RdpTabs prototype (WinForms + TabControl + RDP ActiveX)";
+            Text = "RdpTabs v" + AppVersion();
             Icon = LoadAppIcon();   // explicit: Form.Icon's implicit default kept the old icon
+            CleanupOldBinary();     // leftover from a previous self-update
             ClientSize = new Size(1100, 700);
             StartPosition = FormStartPosition.CenterScreen;
             Font = new Font("Segoe UI", 9F);
@@ -1135,6 +1140,7 @@ namespace RdpTabs
             };
             ContextMenuStrip trayMenu = new ContextMenuStrip();
             trayMenu.Items.Add("Open", null, delegate { RestoreFromTray(); });
+            trayMenu.Items.Add("Check for updates", null, delegate { CheckForUpdates(false); });
             trayMenu.Items.Add("Exit", null, delegate { _forceExit = true; Close(); });
             _tray.ContextMenuStrip = trayMenu;
             FormClosing += delegate(object sender, FormClosingEventArgs e)
@@ -1160,6 +1166,15 @@ namespace RdpTabs
             if (_autoServer != null)
                 AddSession(_autoServer, "", "", "", false);   // command-line auto-connect
             RefreshStartPage();
+            // silent update check once per start, after the UI has settled
+            Timer updateTimer = new Timer { Interval = 3000 };
+            updateTimer.Tick += delegate
+            {
+                updateTimer.Stop();
+                updateTimer.Dispose();
+                CheckForUpdates(true);
+            };
+            updateTimer.Start();
         }
 
         // Form.Icon's implicit default does not reliably follow the /win32icon
@@ -1169,6 +1184,145 @@ namespace RdpTabs
         {
             try { return Icon.ExtractAssociatedIcon(Application.ExecutablePath); }
             catch { return SystemIcons.Application; }
+        }
+
+        // ---- version + self-update against GitHub Releases ----
+        // Release flow: push a tag vN.N.N -> CI builds with /version:N.N.N and
+        // attaches bin/RdpTabs.exe to the release. The updater reads tag_name,
+        // compares with the assembly version and self-replaces via rename:
+        // a running exe cannot be overwritten, but it CAN be renamed.
+
+        private const string RepoSlug = "fetaoily/RdpTabs";
+
+        private static string AppVersion()
+        {
+            return Assembly.GetExecutingAssembly().GetName().Version.ToString(3);
+        }
+
+        private static void CleanupOldBinary()
+        {
+            try
+            {
+                string old = Application.ExecutablePath + ".old";
+                if (File.Exists(old)) File.Delete(old);
+            }
+            catch (Exception ex) { Log.W("cleanup .old failed: " + ex.Message); }
+        }
+
+        // silent=true: only surface a dialog when a newer version exists
+        private void CheckForUpdates(bool silent)
+        {
+            System.Threading.ThreadPool.QueueUserWorkItem(delegate
+            {
+                string latest = null;
+                string error = null;
+                try { latest = FetchLatestTag(); }
+                catch (Exception ex) { error = ex.Message; Log.W("update check failed: " + ex.Message); }
+
+                if (error != null)
+                {
+                    if (!silent) BeginInvoke((MethodInvoker)delegate
+                    {
+                        MessageBox.Show(this, "Update check failed:\n\n" + error,
+                            "Check for updates", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                    });
+                    return;
+                }
+                if (latest == null)
+                {
+                    if (!silent) BeginInvoke((MethodInvoker)delegate
+                    {
+                        MessageBox.Show(this, "No releases found in " + RepoSlug + ".",
+                            "Check for updates", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                    });
+                    return;
+                }
+                if (CompareVersions(latest, AppVersion()) > 0)
+                {
+                    BeginInvoke((MethodInvoker)delegate { OfferUpdate(latest); });
+                }
+                else if (!silent)
+                {
+                    BeginInvoke((MethodInvoker)delegate
+                    {
+                        MessageBox.Show(this, "You are running the latest version (" + AppVersion() + ").",
+                            "Check for updates", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                    });
+                }
+            });
+        }
+
+        private static string FetchLatestTag()
+        {
+            using (WebClient wc = new WebClient())
+            {
+                wc.Headers.Add("User-Agent", "RdpTabs-Updater");
+                string json = wc.DownloadString("https://api.github.com/repos/" + RepoSlug + "/releases/latest");
+                Match m = Regex.Match(json, "\"tag_name\"\\s*:\\s*\"v?([0-9.]+)\"");
+                return m.Success ? m.Groups[1].Value : null;
+            }
+        }
+
+        private static int CompareVersions(string a, string b)
+        {
+            string[] pa = a.Split('.'), pb = b.Split('.');
+            for (int i = 0; i < Math.Max(pa.Length, pb.Length); i++)
+            {
+                int va = i < pa.Length ? int.Parse(pa[i]) : 0;
+                int vb = i < pb.Length ? int.Parse(pb[i]) : 0;
+                if (va != vb) return va - vb;
+            }
+            return 0;
+        }
+
+        private void OfferUpdate(string latest)
+        {
+            DialogResult r = MessageBox.Show(this,
+                "RdpTabs " + latest + " is available (installed: " + AppVersion() + ").\n\n"
+                + "Download and install now? The app will restart.",
+                "Update available", MessageBoxButtons.YesNo, MessageBoxIcon.Question);
+            if (r == DialogResult.Yes) InstallUpdate(latest);
+        }
+
+        private void InstallUpdate(string latest)
+        {
+            Cursor = Cursors.WaitCursor;
+            try
+            {
+                string exe = Application.ExecutablePath;
+                string tmp = exe + ".new";
+                string url;
+                using (WebClient wc = new WebClient())
+                {
+                    wc.Headers.Add("User-Agent", "RdpTabs-Updater");
+                    string json = wc.DownloadString("https://api.github.com/repos/" + RepoSlug + "/releases/latest");
+                    Match m = Regex.Match(json, "\"browser_download_url\"\\s*:\\s*\"([^\"]+?/RdpTabs\\.exe)\"");
+                    if (!m.Success) throw new Exception("RdpTabs.exe asset not found in the latest release");
+                    url = m.Groups[1].Value;
+                }
+                Log.W("downloading update " + latest + " from " + url);
+                using (WebClient wc = new WebClient())
+                {
+                    wc.Headers.Add("User-Agent", "RdpTabs-Updater");
+                    wc.DownloadFile(url, tmp);
+                }
+
+                // rename dance: the running exe cannot be overwritten but can be renamed
+                string bak = exe + ".old";
+                File.Move(exe, bak);
+                File.Move(tmp, exe);
+                Log.W("update installed, restarting as " + latest);
+                Process.Start(exe);
+                _forceExit = true;
+                Close();
+            }
+            catch (Exception ex)
+            {
+                MessageBox.Show(this, "Update failed:\n\n" + ex.Message,
+                    "Update failed", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                try { File.Delete(Application.ExecutablePath + ".new"); } catch { }
+            }
+            finally { Cursor = Cursors.Default; }
         }
 
         // ---- close flow: exit (disconnect all) vs minimize-to-tray ----

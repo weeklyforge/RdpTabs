@@ -1,8 +1,13 @@
 # Build RdpTabs.exe with the in-box .NET Framework compiler (no SDK needed)
+# Version: single source of truth, baked into the assembly via a generated
+# Version.cs (the in-box csc has no /version flag). CI passes the git tag.
+param([string]$Version = '1.0.0')
 $ErrorActionPreference = 'Stop'
 $csc = Join-Path $env:WINDIR 'Microsoft.NET\Framework64\v4.0.30319\csc.exe'
 if (-not (Test-Path $csc)) { throw "csc.exe not found at $csc" }
 New-Item -ItemType Directory -Force (Join-Path $PSScriptRoot 'bin') | Out-Null
+Set-Content -Path (Join-Path $PSScriptRoot 'bin\Version.cs') `
+    -Value "[assembly: System.Reflection.AssemblyVersion(`"$Version`")]"
 & $csc /nologo /target:winexe /platform:x64 /utf8output `
     /out:"$PSScriptRoot\bin\RdpTabs.exe" `
     /r:System.dll /r:System.Core.dll /r:System.Drawing.dll /r:System.Windows.Forms.dll /r:Microsoft.CSharp.dll /r:System.Security.dll `
