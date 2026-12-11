@@ -1296,11 +1296,24 @@ namespace RdpTabs
             {
                 _fsPanel.Controls.Add(s.Rdp);   // re-parent: same trick native mstsc uses
                 s.Rdp.Dock = DockStyle.Fill;
+                // re-parenting recreates the OCX window and the remote framebuffer
+                // display goes black — a hide/show cycle restores the rendering
+                // (verified: switching away and back used to fix it)
+                s.Rdp.Visible = false;
+                BeginInvoke((MethodInvoker)delegate
+                {
+                    s.Rdp.Visible = true;
+                    s.Rdp.Focus();
+                    RefreshBarChips(true);
+                });
             }
-            s.Rdp.Visible = true;
-            s.Rdp.BringToFront();
-            s.Rdp.Focus();
-            RefreshBarChips(true);
+            else
+            {
+                s.Rdp.Visible = true;
+                s.Rdp.BringToFront();
+                s.Rdp.Focus();
+                RefreshBarChips(true);
+            }
         }
 
         private void ReturnToTab(Session s)
@@ -1530,6 +1543,7 @@ namespace RdpTabs
                         SafeGet(() => (int)ocx.ColorDepth)));
 
                     ocx.Connect();
+                    if (_fullscreen) SwitchFullscreenTo(page);   // auto-switch to the newly connected session
                     Log.W("Connect() returned; Connected=" + SafeConnected(ocx));
                 }
                 catch (Exception ex)
