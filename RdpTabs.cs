@@ -1127,12 +1127,17 @@ namespace RdpTabs
             StartShortcutTimer();
 
             _fsPanel = new Panel { Dock = DockStyle.Fill, Visible = false, BackColor = Color.Black };
-            _bar.SwitchRequested = delegate(TabPage page) { SwitchFullscreenTo(page); };
+            _bar.SwitchRequested = delegate(TabPage page)
+            {
+                SwitchFullscreenTo(page);
+                Activate();            // chip click is explicit intent: focus the session
+                _bar.BringToFront();   // activation pushed the main form above the bar
+            };
             _bar.CloseActiveRequested = delegate { if (_fsSession != null) ConfirmCloseSession(_fsSession.Page); };
             _bar.ChipCloseRequested = delegate(TabPage page) { ConfirmCloseSession(page); };
             _bar.NewRequested = delegate { OpenConnect(null, null, null); };
             _bar.MinimizeRequested = delegate { WindowState = FormWindowState.Minimized; };
-            _bar.RestoreRequested = delegate { ExitFullscreen(); };   // un-maximize == leave fullscreen
+            _bar.RestoreRequested = delegate { ExitFullscreen(); Activate(); };   // un-maximize == leave fullscreen
             Activated += delegate { if (_fullscreen) _bar.Show(); };
             FormClosed += delegate { _bar.Dispose(); _tray.Dispose(); };
             // Tray icon: resident (always visible) while the app runs.
@@ -2304,10 +2309,14 @@ namespace RdpTabs
             if (_fullscreen)
             {
                 RefreshBarChips(false);
-                // state-based visibility instead of event-driven hide: spurious
-                // Deactivate events (IME popups, activation flicker on tab
-                // switch) must not hide the bar while we are still foreground
-                bool barShow = _sessions.Count > 0 && ForegroundIsOurs();
+                // Visibility follows mstsc semantics: the bar lives while the
+                // fullscreen session lives, regardless of focus. Hiding is the
+                // bar's own pin/auto-hide slide job, never a focus job. (The
+                // earlier foreground check hid the bar as soon as the user
+                // clicked any host window — a 1s-tick disappearance.)
+                // Event-driven hide is also wrong: spurious Deactivates (IME
+                // popups, activation flicker) would flicker the bar.
+                bool barShow = _sessions.Count > 0;
                 if (_bar.Visible != barShow)
                 {
                     if (barShow) _bar.Show(); else _bar.Hide();
