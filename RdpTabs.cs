@@ -754,9 +754,15 @@ namespace RdpTabs
 
         private void DrawGlyph(Graphics g, int codepoint, Rectangle r)
         {
+            // GDI+ centers the font LINE box, and at 8.5pt the MDL2 ink rides
+            // ~2px high inside it: measured ink centers for E718/E840/E921/
+            // E923/E8BB all land 2px above the 32px bar's center. Nudge the
+            // draw rect down so the INK is centered (most visible on the tall
+            // tilted pin E840 in auto-hide state).
+            const int InkBias = 2;
             using (var b = new SolidBrush(GlyphInk))
             using (var fmt = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center })
-                g.DrawString(char.ConvertFromUtf32(codepoint), GlyphFont, b, new RectangleF(r.X, r.Y, r.Width, r.Height), fmt);
+                g.DrawString(char.ConvertFromUtf32(codepoint), GlyphFont, b, new RectangleF(r.X, r.Y + InkBias, r.Width, r.Height), fmt);
         }
 
         // ---- layout / data ----
