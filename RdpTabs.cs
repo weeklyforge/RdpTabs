@@ -53,6 +53,11 @@ namespace RdpTabs
         [STAThread]
         private static void Main(string[] args)
         {
+            // Compiled by the in-box csc without a TargetFrameworkAttribute,
+            // so the 4.8 runtime applies 4.0-era defaults: ServicePointManager
+            // negotiates only SSL3/TLS1.0 and every HTTPS call to GitHub died
+            // with "Could not create SSL/TLS secure channel". Opt in to TLS 1.2.
+            ServicePointManager.SecurityProtocol |= SecurityProtocolType.Tls12;
             Log.W("==== start ====");
             Log.W("process bits: " + (IntPtr.Size == 8 ? "64-bit" : "32-bit")
                   + "  Is64BitProcess=" + Environment.Is64BitProcess);
@@ -1191,9 +1196,11 @@ namespace RdpTabs
 
         // ---- version + self-update against GitHub Releases ----
         // Release flow: push a tag vN.N.N -> CI builds with /version:N.N.N and
-        // attaches bin/RdpTabs.exe to the release. The updater reads tag_name,
-        // compares with the assembly version and self-replaces via rename:
-        // a running exe cannot be overwritten, but it CAN be renamed.
+        // attaches bin/RdpTabs.exe to the release. The updater resolves the
+        // latest tag via the releases/latest REDIRECT (302 Location), not the
+        // REST API: unauthenticated API quota is 60/h per exit IP, which dies
+        // instantly on shared proxy exits. Asset URLs are constructed from the
+        // tag; the download CDN is not rate limited.
 
         private const string RepoSlug = "weeklyforge/RdpTabs";
 
@@ -1257,11 +1264,16 @@ namespace RdpTabs
 
         private static string FetchLatestTag()
         {
-            using (WebClient wc = new WebClient())
+            // /releases/latest 302s to /releases/tag/vX.Y.Z (or to /releases
+            // when no release exists). The redirect is not API-rate-limited.
+            HttpWebRequest req = (HttpWebRequest)WebRequest.Create(
+                "https://github.com/" + RepoSlug + "/releases/latest");
+            req.UserAgent = "RdpTabs-Updater";
+            req.AllowAutoRedirect = false;
+            using (HttpWebResponse resp = (HttpWebResponse)req.GetResponse())
             {
-                wc.Headers.Add("User-Agent", "RdpTabs-Updater");
-                string json = wc.DownloadString("https://api.github.com/repos/" + RepoSlug + "/releases/latest");
-                Match m = Regex.Match(json, "\"tag_name\"\\s*:\\s*\"v?([0-9.]+)\"");
+                string loc = resp.Headers["Location"];
+                Match m = Regex.Match(loc ?? "", "/tag/v?([0-9.]+)$");
                 return m.Success ? m.Groups[1].Value : null;
             }
         }
@@ -1290,7 +1302,7 @@ namespace RdpTabs
             {
                 try
                 {
-                    string url = FetchAssetUrl();
+                    string url = FetchAssetUrl(latest);
                     Log.W("downloading update " + latest + " from " + url);
                     using (WebClient wc = new WebClient())
                     {
@@ -1315,16 +1327,10 @@ namespace RdpTabs
             });
         }
 
-        private static string FetchAssetUrl()
+        private static string FetchAssetUrl(string latest)
         {
-            using (WebClient wc = new WebClient())
-            {
-                wc.Headers.Add("User-Agent", "RdpTabs-Updater");
-                string json = wc.DownloadString("https://api.github.com/repos/" + RepoSlug + "/releases/latest");
-                Match m = Regex.Match(json, "\"browser_download_url\"\\s*:\\s*\"([^\"]+?/RdpTabs\\.exe)\"");
-                if (!m.Success) throw new Exception("RdpTabs.exe asset not found in the latest release");
-                return m.Groups[1].Value;
-            }
+            return "https://github.com/" + RepoSlug + "/releases/download/v"
+                 + latest + "/RdpTabs.exe";
         }
 
         private void OfferRestart(string latest)
