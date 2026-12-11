@@ -152,6 +152,8 @@ namespace RdpTabs
         private readonly TextBox _password;
         private readonly TextBox _domain;
         private CheckBox _savePwd;
+        private ComboBox _recent;
+        private readonly List<HistoryStore.Entry> _recentEntries = new List<HistoryStore.Entry>();
 
         public string Server { get { return _server.Text.Trim(); } }
         public string UserName { get { return _user.Text.Trim(); } }
@@ -176,7 +178,7 @@ namespace RdpTabs
             Font = new Font("Segoe UI", 9F);
             AutoScaleMode = AutoScaleMode.Dpi;
             BackColor = Color.White;
-            ClientSize = new Size(440, 312);
+            ClientSize = new Size(440, 348);
 
             Controls.Add(new Label
             {
@@ -188,18 +190,53 @@ namespace RdpTabs
                 AutoSize = true
             });
 
-            _server = MakeField("Server", 66, presetServer ?? "", 0);
-            _user = MakeField("User name", 108, presetUser ?? "", 1);
-            _password = MakeField("Password", 150, presetPassword ?? "", 2);
+            var recentLabel = new Label
+            {
+                Text = "Recent",
+                ForeColor = SecondaryInk,
+                BackColor = Color.Transparent,
+                Location = new Point(20, 48),
+                Size = new Size(92, 20),
+                TextAlign = ContentAlignment.MiddleRight
+            };
+            _recent = new ComboBox
+            {
+                DropDownStyle = ComboBoxStyle.DropDownList,
+                Location = new Point(122, 44),
+                Size = new Size(298, 24),
+                TabIndex = 0
+            };
+            var recentEntries = HistoryStore.Load();
+            int preselect = -1;
+            for (int i = 0; i < recentEntries.Count; i++)
+            {
+                HistoryStore.Entry e = recentEntries[i];
+                _recentEntries.Add(e);
+                _recent.Items.Add(e.Server + (e.User.Length > 0 ? "  ·  " + e.User : ""));
+                if (string.Equals(e.Server, presetServer, StringComparison.OrdinalIgnoreCase) &&
+                    (presetUser == null || string.Equals(e.User, presetUser, StringComparison.OrdinalIgnoreCase)))
+                    preselect = i;
+            }
+            if (recentEntries.Count > 0)
+            {
+                Controls.Add(recentLabel);
+                Controls.Add(_recent);
+                _recent.SelectedIndexChanged += delegate { FillFromRecent(); };
+                if (preselect >= 0) _recent.SelectedIndex = preselect;   // fills the fields from history
+            }
+
+            _server = MakeField("Server", 102, presetServer ?? "", 1);
+            _user = MakeField("User name", 144, presetUser ?? "", 2);
+            _password = MakeField("Password", 186, presetPassword ?? "", 3);
             _password.UseSystemPasswordChar = true;
-            _domain = MakeField("Domain", 192, "", 3);
+            _domain = MakeField("Domain", 228, "", 4);
 
             _savePwd = new CheckBox
             {
                 Text = "Save password",
                 ForeColor = SecondaryInk,
                 BackColor = Color.Transparent,
-                Location = new Point(122, 226),
+                Location = new Point(122, 262),
                 AutoSize = true,
                 TabIndex = 6,
                 Checked = !string.IsNullOrEmpty(presetPassword)
@@ -212,7 +249,7 @@ namespace RdpTabs
                 Font = new Font("Segoe UI", 8.25F),
                 ForeColor = HintInk,
                 BackColor = Color.Transparent,
-                Location = new Point(122, 93),
+                Location = new Point(122, 129),
                 AutoSize = true
             });
 
@@ -220,18 +257,18 @@ namespace RdpTabs
             {
                 Text = "Connect",
                 DialogResult = DialogResult.OK,
-                Location = new Point(226, 254),
+                Location = new Point(226, 290),
                 Size = new Size(92, 30),
-                TabIndex = 4,
+                TabIndex = 7,
                 UseVisualStyleBackColor = true
             };
             var cancel = new Button
             {
                 Text = "Cancel",
                 DialogResult = DialogResult.Cancel,
-                Location = new Point(326, 254),
+                Location = new Point(326, 290),
                 Size = new Size(92, 30),
-                TabIndex = 5,
+                TabIndex = 8,
                 UseVisualStyleBackColor = true
             };
             Controls.Add(connect);
@@ -239,7 +276,19 @@ namespace RdpTabs
             AcceptButton = connect;
             CancelButton = cancel;
 
-            Controls.Add(new Label { Location = new Point(20, 248), Size = new Size(398, 1), BackColor = Divider });
+            Controls.Add(new Label { Location = new Point(20, 284), Size = new Size(398, 1), BackColor = Divider });
+        }
+
+        // fills Server/User/Password from the history entry picked in the Recent combo
+        private void FillFromRecent()
+        {
+            if (_recent.SelectedIndex < 0 || _recent.SelectedIndex >= _recentEntries.Count) return;
+            HistoryStore.Entry e = _recentEntries[_recent.SelectedIndex];
+            _server.Text = e.Server;
+            _user.Text = e.User;
+            string pwd = HistoryStore.Decrypt(e.ProtectedPassword);
+            _password.Text = pwd ?? "";
+            _savePwd.Checked = pwd != null;
         }
 
         private TextBox MakeField(string label, int y, string text, int tabIndex)
