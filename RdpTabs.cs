@@ -481,18 +481,31 @@ namespace RdpTabs
         public Action MinimizeRequested;
         public Action RestoreRequested;
 
-        private static readonly Color BarBack = Color.FromArgb(24, 24, 24);
-        private static readonly Color ChipBack = Color.FromArgb(56, 56, 56);
-        private static readonly Color ChipActive = Color.FromArgb(84, 84, 84);
+        private static readonly Color BarBack = Color.FromArgb(18, 18, 18);
+        private static readonly Color ChipBack = Color.FromArgb(52, 52, 52);
+        private static readonly Color ChipActive = Color.FromArgb(78, 78, 78);
         private static readonly Color ChipInk = Color.FromArgb(235, 235, 235);
         private static readonly Color GlyphInk = Color.FromArgb(230, 230, 230);
         private static readonly Color GlyphDim = Color.FromArgb(140, 140, 140);
         private static readonly Color DotOn = Color.FromArgb(122, 200, 90);
         private static readonly Color DotConnecting = Color.FromArgb(230, 190, 80);
         private static readonly Color DotOff = Color.FromArgb(150, 150, 150);
-        private static readonly Font GlyphFont = new Font("Segoe MDL2 Assets", 9F);
+        private static readonly Color ChipHover = Color.FromArgb(66, 66, 66);
+        private static readonly Font GlyphFont = new Font("Segoe MDL2 Assets", 8.5F);
 
-        private readonly List<Control> _chips = new List<Control>();
+        private sealed class ChipHit
+        {
+            public Rectangle Rect;
+            public TabPage Page;
+            public string Name;
+            public int State;
+            public bool Active;
+            public bool Hover;
+        }
+
+        private readonly List<ChipHit> _chips = new List<ChipHit>();
+        private ChipHit _hoverChip;
+        private Rectangle _plusRect;
         private Button _btnMin;
         private Button _btnRestore;
         private Button _btnClose;
@@ -500,6 +513,8 @@ namespace RdpTabs
         private readonly SignalMeter _signal;
         private readonly Label _title;
         private readonly Timer _hoverTimer;
+        private static readonly Font BarTextFont = new Font("Segoe UI", 8.5F);
+        private static readonly Font PlusFont = new Font("Segoe UI", 10F, FontStyle.Bold);
 
         private bool _autoHide;          // pin state: bar slides up, a sliver stays grabbable
         private bool _dragging;
@@ -508,14 +523,18 @@ namespace RdpTabs
 
         public ConnectionBar()
         {
-            BackColor = BarBack;
-            Height = 44;
+            // all painting is anti-aliased (Region clipping produces jagged corners)
+            SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer |
+                     ControlStyles.UserPaint | ControlStyles.ResizeRedraw, true);
+            DoubleBuffered = true;
+            BackColor = Color.Black;   // matches the fullscreen panel behind the rounded corners
+            Height = 32;
 
             _pin = new Button
             {
                 FlatStyle = FlatStyle.Flat,
-                Size = new Size(36, 32),
-                Location = new Point(10, 6),
+                Size = new Size(26, 24),
+                Location = new Point(6, 4),
                 Font = GlyphFont,
                 Text = char.ConvertFromUtf32(0xE718),   // Pin
                 ForeColor = GlyphInk,
@@ -528,7 +547,7 @@ namespace RdpTabs
             Controls.Add(_pin);
 
             _signal = new SignalMeter();
-            _signal.Location = new Point(54, 12);
+            _signal.Location = new Point(36, 10);
             Controls.Add(_signal);
 
             _title = new Label
@@ -605,15 +624,50 @@ namespace RdpTabs
             Left = Math.Max(0, Math.Min(Parent.ClientSize.Width - Width, newLeft));
         }
 
+        private ChipHit ChipAt(Point p)
+        {
+            foreach (ChipHit c in _chips)
+                if (c.Rect.Contains(p)) return c;
+            return null;
+        }
+
         protected override void OnMouseDown(MouseEventArgs e)
         {
-            OnDragMouseDown(this, e);
+            if (e.Button == MouseButtons.Left && _plusRect.Contains(e.Location))
+            {
+                if (NewRequested != null) NewRequested();
+                return;
+            }
+            ChipHit c = ChipAt(e.Location);
+            if (e.Button == MouseButtons.Left && c != null)
+            {
+                if (SwitchRequested != null) SwitchRequested(c.Page);
+                return;   // chip click; drag starts on the bar background only
+            }
+            if (e.Button == MouseButtons.Right && c != null)
+            {
+                var menu = new ContextMenuStrip();
+                TabPage pg = c.Page;
+                menu.Items.Add("Close", null, delegate { if (ChipCloseRequested != null) ChipCloseRequested(pg); });
+                menu.Show(this, e.Location);
+                return;
+            }
+            OnDragMouseDown(this, e);   // background: start the horizontal drag
             base.OnMouseDown(e);
         }
 
         protected override void OnMouseMove(MouseEventArgs e)
         {
             DragMove();
+            ChipHit c = ChipAt(e.Location);
+            if (c != _hoverChip)
+            {
+                if (_hoverChip != null) _hoverChip.Hover = false;
+                _hoverChip = c;
+                if (c != null) c.Hover = true;
+                Invalidate();
+            }
+            Cursor = c != null ? Cursors.Hand : Cursors.Default;
             base.OnMouseMove(e);
         }
 
@@ -628,7 +682,7 @@ namespace RdpTabs
             var b = new Button
             {
                 FlatStyle = FlatStyle.Flat,
-                Size = new Size(40, 32),
+                Size = new Size(34, 24),
                 Font = GlyphFont,
                 Text = char.ConvertFromUtf32(glyph),
                 ForeColor = GlyphInk,
@@ -641,78 +695,42 @@ namespace RdpTabs
             return b;
         }
 
-        // Rebuilds the left-side tab chips. Cheap change-detection happens in the
-        // owner (signature string), so this runs only when something really changed.
+        // Records chip hit-zones and lays out the child controls. The chips
+        // themselves are painted in OnPaint (anti-aliased, no Region jaggies).
         public void SetChips(IList<ChipInfo> chips)
         {
-            foreach (Control c in _chips)
-            {
-                Controls.Remove(c);
-                c.Dispose();
-            }
             _chips.Clear();
+            _hoverChip = null;
 
-            int x = 94;   // pin + signal meter
+            int x = 62;   // pin + signal meter
             string activeName = null;
             int activeQuality = -1;
             foreach (ChipInfo c in chips)
             {
-                int w = 26 + TextRenderer.MeasureText(c.Name, Font).Width;
-                var chip = new Button
+                int w = 20 + TextRenderer.MeasureText(c.Name, BarTextFont).Width;
+                _chips.Add(new ChipHit
                 {
-                    Text = c.Name,
-                    FlatStyle = FlatStyle.Flat,
-                    Size = new Size(w, 28),
-                    Location = new Point(x, 8),
-                    BackColor = c.Active ? ChipActive : ChipBack,
-                    ForeColor = ChipInk,
-                    TextAlign = ContentAlignment.MiddleLeft,
-                    Padding = new Padding(20, 0, 6, 0),
-                    TabStop = false,
-                    UseVisualStyleBackColor = false
-                };
-                chip.FlatAppearance.BorderSize = 0;
-                chip.FlatAppearance.MouseOverBackColor = ChipActive;
-
-                var dot = new Panel { Size = new Size(8, 8), Location = new Point(8, 10), BackColor = DotFor(c.State) };
-                chip.Controls.Add(dot);
-
-                TabPage pg = c.Page;
-                chip.Click += delegate { if (SwitchRequested != null) SwitchRequested(pg); };
-                var menu = new ContextMenuStrip();
-                menu.Items.Add("Close", null, delegate { if (ChipCloseRequested != null) ChipCloseRequested(pg); });
-                chip.ContextMenuStrip = menu;
-                chip.Region = new Region(RoundedRegion(w, 28, 8));   // soften the tab, native-like
-
-                Controls.Add(chip);
-                _chips.Add(chip);
+                    Rect = new Rectangle(x, 5, w, 22),
+                    Page = c.Page,
+                    Name = c.Name,
+                    State = c.State,
+                    Active = c.Active
+                });
                 if (c.Active) { activeName = c.Name; activeQuality = c.Quality; }
-                x += w + 6;
+                x += w + 4;
             }
+            _plusRect = new Rectangle(x, 5, 24, 22);
+            x += 24 + 6;
 
-            var plus = new Button
-            {
-                Text = "+",
-                FlatStyle = FlatStyle.Flat,
-                Size = new Size(32, 28),
-                Location = new Point(x, 8),
-                BackColor = BarBack,
-                ForeColor = ChipInk,
-                TabStop = false,
-                UseVisualStyleBackColor = false
-            };
-            plus.FlatAppearance.BorderSize = 0;
-            plus.FlatAppearance.MouseOverBackColor = ChipActive;
-            plus.Click += delegate { if (NewRequested != null) NewRequested(); };
-            Controls.Add(plus);
-            _chips.Add(plus);
-            x += 30 + 8;
-
-            // caption buttons pinned to the right edge
-            Width = x + 3 * 40 + 16;
-            _btnMin.Location = new Point(Width - 124, 6);
-            _btnRestore.Location = new Point(Width - 84, 6);
-            _btnClose.Location = new Point(Width - 44, 6);
+            // caption buttons pinned to the right edge; never narrower than the
+            // native bar's proportion of the screen (42%), never wider than it
+            Width = Math.Max(x + 3 * 34 + 12,
+                Parent == null ? 0 : Math.Min(Parent.ClientSize.Width * 42 / 100, 900));
+            if (Parent != null && Width > Parent.ClientSize.Width - 20)
+                Width = Parent.ClientSize.Width - 20;
+            _btnMin.Location = new Point(Width - 110, 4);
+            _btnRestore.Location = new Point(Width - 74, 4);
+            _btnClose.Location = new Point(Width - 38, 4);
 
             // signal meter shows the ACTIVE session's quality
             _signal.Bars = activeQuality < 0 ? 4 : Math.Min(4, Math.Max(0, activeQuality));
@@ -723,15 +741,16 @@ namespace RdpTabs
             if (_title.Text.Length > 0)
             {
                 int titleW = TextRenderer.MeasureText(_title.Text, _title.Font).Width;
-                int space = (Width - 136) - x;
+                int space = (Width - 114) - x;
                 if (space > titleW + 12)
                 {
                     _title.Visible = true;
-                    _title.Location = new Point(x + (space - titleW) / 2, 13);
+                    _title.Location = new Point(x + (space - titleW) / 2, 7);
                 }
                 else _title.Visible = false;
             }
             else _title.Visible = false;
+            Invalidate();
         }
 
         private static Color DotFor(int state)
@@ -739,27 +758,43 @@ namespace RdpTabs
             return state == 1 ? DotOn : state == 2 ? DotConnecting : DotOff;
         }
 
-        protected override void OnResize(EventArgs e)
-        {
-            base.OnResize(e);
-            Region = new Region(RoundedRegion(Width, Height, 14));
-        }
-
-        // subtle outline, like the native bar's rim
+        // anti-aliased rounded bar + chips. Region clipping produced jagged
+        // corners, so everything here is painted with SmoothingMode.AntiAlias;
+        // the area outside the rounded path is filled black to blend seamlessly
+        // with the fullscreen panel behind.
         protected override void OnPaint(PaintEventArgs e)
         {
             base.OnPaint(e);
-            using (var p = new Pen(Color.FromArgb(88, 88, 88), 1))
-                e.Graphics.DrawPath(p, RoundedRegion(Width - 1, Height - 1, 14));
+            e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
+            using (var back = new SolidBrush(Color.Black))
+                e.Graphics.FillRectangle(back, ClientRectangle);
+            using (var path = RoundedRegion(0, 0, Width, Height, 10))
+            {
+                using (var b = new SolidBrush(BarBack)) e.Graphics.FillPath(b, path);
+                using (var p = new Pen(Color.FromArgb(88, 88, 88), 1)) e.Graphics.DrawPath(p, path);
+            }
+            foreach (ChipHit c in _chips)
+            {
+                using (var cp = RoundedRegion(c.Rect.X, c.Rect.Y, c.Rect.Width, c.Rect.Height, 6))
+                using (var b = new SolidBrush(c.Active ? ChipActive : (c.Hover ? ChipHover : ChipBack)))
+                    e.Graphics.FillPath(b, cp);
+                using (var b = new SolidBrush(DotFor(c.State)))
+                    e.Graphics.FillRectangle(b, c.Rect.X + 7, c.Rect.Y + 8, 6, 6);
+                TextRenderer.DrawText(e.Graphics, c.Name, BarTextFont,
+                    new Rectangle(c.Rect.X + 17, c.Rect.Y, c.Rect.Width - 20, c.Rect.Height),
+                    ChipInk, TextFormatFlags.VerticalCenter | TextFormatFlags.Left | TextFormatFlags.EndEllipsis);
+            }
+            TextRenderer.DrawText(e.Graphics, "+", PlusFont, _plusRect, GlyphInk,
+                TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter);
         }
 
-        private static GraphicsPath RoundedRegion(int w, int h, int r)
+        private static GraphicsPath RoundedRegion(int x, int y, int w, int h, int r)
         {
             var p = new GraphicsPath();
-            p.AddArc(0, 0, 2 * r, 2 * r, 180, 90);
-            p.AddArc(w - 2 * r - 1, 0, 2 * r, 2 * r, 270, 90);
-            p.AddArc(w - 2 * r - 1, h - 2 * r - 1, 2 * r, 2 * r, 0, 90);
-            p.AddArc(0, h - 2 * r - 1, 2 * r, 2 * r, 90, 90);
+            p.AddArc(x, y, 2 * r, 2 * r, 180, 90);
+            p.AddArc(x + w - 2 * r - 1, y, 2 * r, 2 * r, 270, 90);
+            p.AddArc(x + w - 2 * r - 1, y + h - 2 * r - 1, 2 * r, 2 * r, 0, 90);
+            p.AddArc(x, y + h - 2 * r - 1, 2 * r, 2 * r, 90, 90);
             p.CloseFigure();
             return p;
         }
@@ -770,16 +805,16 @@ namespace RdpTabs
         private sealed class SignalMeter : Panel
         {
             public int Bars = 4;
-            public SignalMeter() { Size = new Size(32, 20); BackColor = BarBack; }
+            public SignalMeter() { Size = new Size(22, 12); BackColor = BarBack; }
             protected override void OnPaint(PaintEventArgs e)
             {
                 base.OnPaint(e);
-                int[] heights = { 6, 10, 14, 18 };
+                int[] heights = { 4, 7, 10, 12 };
                 for (int i = 0; i < 4; i++)
                 {
                     bool lit = i < Bars;
                     using (var b = new SolidBrush(lit ? Color.FromArgb(225, 225, 225) : Color.FromArgb(88, 88, 88)))
-                        e.Graphics.FillRectangle(b, 2 + i * 7, 20 - heights[i], 5, heights[i]);
+                        e.Graphics.FillRectangle(b, 2 + i * 4, 12 - heights[i], 3, heights[i]);
                 }
             }
         }
