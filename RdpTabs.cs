@@ -296,13 +296,13 @@ namespace RdpTabs
         public ConnectionBar()
         {
             BackColor = BarBack;
-            Height = 36;
+            Height = 44;
 
             _pin = new Button
             {
                 FlatStyle = FlatStyle.Flat,
-                Size = new Size(30, 26),
-                Location = new Point(8, 5),
+                Size = new Size(36, 32),
+                Location = new Point(10, 6),
                 Font = GlyphFont,
                 Text = char.ConvertFromUtf32(0xE718),   // Pin
                 ForeColor = GlyphInk,
@@ -315,7 +315,7 @@ namespace RdpTabs
             Controls.Add(_pin);
 
             _signal = new SignalMeter();
-            _signal.Location = new Point(42, 10);
+            _signal.Location = new Point(54, 12);
             Controls.Add(_signal);
 
             _title = new Label
@@ -346,6 +346,8 @@ namespace RdpTabs
         private void SetAutoHide(bool on)
         {
             _autoHide = on;
+            // native-style two-state pin: upright = bar stays, tilted = bar slides away
+            _pin.Text = char.ConvertFromUtf32(on ? 0xE840 : 0xE718);
             _pin.ForeColor = on ? GlyphDim : GlyphInk;
         }
 
@@ -399,7 +401,7 @@ namespace RdpTabs
             var b = new Button
             {
                 FlatStyle = FlatStyle.Flat,
-                Size = new Size(36, 26),
+                Size = new Size(40, 32),
                 Font = GlyphFont,
                 Text = char.ConvertFromUtf32(glyph),
                 ForeColor = GlyphInk,
@@ -423,7 +425,7 @@ namespace RdpTabs
             }
             _chips.Clear();
 
-            int x = 74;   // pin + signal meter
+            int x = 94;   // pin + signal meter
             string activeName = null;
             int activeQuality = -1;
             foreach (ChipInfo c in chips)
@@ -433,8 +435,8 @@ namespace RdpTabs
                 {
                     Text = c.Name,
                     FlatStyle = FlatStyle.Flat,
-                    Size = new Size(w, 24),
-                    Location = new Point(x, 6),
+                    Size = new Size(w, 28),
+                    Location = new Point(x, 8),
                     BackColor = c.Active ? ChipActive : ChipBack,
                     ForeColor = ChipInk,
                     TextAlign = ContentAlignment.MiddleLeft,
@@ -445,7 +447,7 @@ namespace RdpTabs
                 chip.FlatAppearance.BorderSize = 0;
                 chip.FlatAppearance.MouseOverBackColor = ChipActive;
 
-                var dot = new Panel { Size = new Size(8, 8), Location = new Point(8, 8), BackColor = DotFor(c.State) };
+                var dot = new Panel { Size = new Size(8, 8), Location = new Point(8, 10), BackColor = DotFor(c.State) };
                 chip.Controls.Add(dot);
 
                 string name = c.Name;
@@ -453,6 +455,7 @@ namespace RdpTabs
                 var menu = new ContextMenuStrip();
                 menu.Items.Add("Close", null, delegate { if (ChipCloseRequested != null) ChipCloseRequested(name); });
                 chip.ContextMenuStrip = menu;
+                chip.Region = new Region(RoundedRegion(w, 28, 8));   // soften the tab, native-like
 
                 Controls.Add(chip);
                 _chips.Add(chip);
@@ -464,8 +467,8 @@ namespace RdpTabs
             {
                 Text = "+",
                 FlatStyle = FlatStyle.Flat,
-                Size = new Size(30, 24),
-                Location = new Point(x, 6),
+                Size = new Size(32, 28),
+                Location = new Point(x, 8),
                 BackColor = BarBack,
                 ForeColor = ChipInk,
                 TabStop = false,
@@ -479,10 +482,10 @@ namespace RdpTabs
             x += 30 + 8;
 
             // caption buttons pinned to the right edge
-            Width = x + 3 * 36 + 14;
-            _btnMin.Location = new Point(Width - 112, 5);
-            _btnRestore.Location = new Point(Width - 76, 5);
-            _btnClose.Location = new Point(Width - 40, 5);
+            Width = x + 3 * 40 + 16;
+            _btnMin.Location = new Point(Width - 124, 6);
+            _btnRestore.Location = new Point(Width - 84, 6);
+            _btnClose.Location = new Point(Width - 44, 6);
 
             // signal meter shows the ACTIVE session's quality
             _signal.Bars = activeQuality < 0 ? 4 : Math.Min(4, Math.Max(0, activeQuality));
@@ -493,11 +496,11 @@ namespace RdpTabs
             if (_title.Text.Length > 0)
             {
                 int titleW = TextRenderer.MeasureText(_title.Text, _title.Font).Width;
-                int space = (Width - 114) - x;
+                int space = (Width - 136) - x;
                 if (space > titleW + 12)
                 {
                     _title.Visible = true;
-                    _title.Location = new Point(x + (space - titleW) / 2, 8);
+                    _title.Location = new Point(x + (space - titleW) / 2, 13);
                 }
                 else _title.Visible = false;
             }
@@ -512,7 +515,15 @@ namespace RdpTabs
         protected override void OnResize(EventArgs e)
         {
             base.OnResize(e);
-            Region = new Region(RoundedRegion(Width, Height, 12));
+            Region = new Region(RoundedRegion(Width, Height, 14));
+        }
+
+        // subtle outline, like the native bar's rim
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            base.OnPaint(e);
+            using (var p = new Pen(Color.FromArgb(88, 88, 88), 1))
+                e.Graphics.DrawPath(p, RoundedRegion(Width - 1, Height - 1, 14));
         }
 
         private static GraphicsPath RoundedRegion(int w, int h, int r)
@@ -532,16 +543,16 @@ namespace RdpTabs
         private sealed class SignalMeter : Panel
         {
             public int Bars = 4;
-            public SignalMeter() { Size = new Size(26, 16); BackColor = BarBack; }
+            public SignalMeter() { Size = new Size(32, 20); BackColor = BarBack; }
             protected override void OnPaint(PaintEventArgs e)
             {
                 base.OnPaint(e);
-                int[] heights = { 5, 8, 11, 14 };
+                int[] heights = { 6, 10, 14, 18 };
                 for (int i = 0; i < 4; i++)
                 {
                     bool lit = i < Bars;
                     using (var b = new SolidBrush(lit ? Color.FromArgb(225, 225, 225) : Color.FromArgb(88, 88, 88)))
-                        e.Graphics.FillRectangle(b, 2 + i * 6, 16 - heights[i], 4, heights[i]);
+                        e.Graphics.FillRectangle(b, 2 + i * 7, 20 - heights[i], 5, heights[i]);
                 }
             }
         }
