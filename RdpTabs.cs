@@ -18,6 +18,8 @@ using System.Drawing;
 using System.Drawing.Drawing2D;
 using System.IO;
 using System.Runtime.InteropServices;
+using System.Security.Cryptography;
+using System.Text;
 using System.Windows.Forms;
 
 namespace RdpTabs
@@ -138,18 +140,20 @@ namespace RdpTabs
         private readonly TextBox _user;
         private readonly TextBox _password;
         private readonly TextBox _domain;
+        private CheckBox _savePwd;
 
         public string Server { get { return _server.Text.Trim(); } }
         public string UserName { get { return _user.Text.Trim(); } }
         public string Password { get { return _password.Text; } }
         public string Domain { get { return _domain.Text.Trim(); } }
+        public bool SavePassword { get { return _savePwd != null && _savePwd.Checked; } }
 
         private static readonly Color Ink = Color.FromArgb(31, 31, 31);
         private static readonly Color SecondaryInk = Color.FromArgb(96, 96, 96);
         private static readonly Color HintInk = Color.FromArgb(150, 150, 150);
         private static readonly Color Divider = Color.FromArgb(229, 229, 229);
 
-        public ConnectForm(string presetServer)
+        public ConnectForm(string presetServer, string presetUser, string presetPassword)
         {
             Text = "New RDP Connection";
             FormBorderStyle = FormBorderStyle.FixedDialog;
@@ -161,7 +165,7 @@ namespace RdpTabs
             Font = new Font("Segoe UI", 9F);
             AutoScaleMode = AutoScaleMode.Dpi;
             BackColor = Color.White;
-            ClientSize = new Size(440, 284);
+            ClientSize = new Size(440, 312);
 
             Controls.Add(new Label
             {
@@ -174,10 +178,22 @@ namespace RdpTabs
             });
 
             _server = MakeField("Server", 66, presetServer ?? "", 0);
-            _user = MakeField("User name", 108, "", 1);
-            _password = MakeField("Password", 150, "", 2);
+            _user = MakeField("User name", 108, presetUser ?? "", 1);
+            _password = MakeField("Password", 150, presetPassword ?? "", 2);
             _password.UseSystemPasswordChar = true;
             _domain = MakeField("Domain", 192, "", 3);
+
+            _savePwd = new CheckBox
+            {
+                Text = "Save password",
+                ForeColor = SecondaryInk,
+                BackColor = Color.Transparent,
+                Location = new Point(122, 226),
+                AutoSize = true,
+                TabIndex = 6,
+                Checked = !string.IsNullOrEmpty(presetPassword)
+            };
+            Controls.Add(_savePwd);
 
             Controls.Add(new Label
             {
@@ -193,7 +209,7 @@ namespace RdpTabs
             {
                 Text = "Connect",
                 DialogResult = DialogResult.OK,
-                Location = new Point(226, 238),
+                Location = new Point(226, 254),
                 Size = new Size(92, 30),
                 TabIndex = 4,
                 UseVisualStyleBackColor = true
@@ -202,7 +218,7 @@ namespace RdpTabs
             {
                 Text = "Cancel",
                 DialogResult = DialogResult.Cancel,
-                Location = new Point(326, 238),
+                Location = new Point(326, 254),
                 Size = new Size(92, 30),
                 TabIndex = 5,
                 UseVisualStyleBackColor = true
@@ -212,7 +228,7 @@ namespace RdpTabs
             AcceptButton = connect;
             CancelButton = cancel;
 
-            Controls.Add(new Label { Location = new Point(20, 224), Size = new Size(398, 1), BackColor = Divider });
+            Controls.Add(new Label { Location = new Point(20, 248), Size = new Size(398, 1), BackColor = Divider });
         }
 
         private TextBox MakeField(string label, int y, string text, int tabIndex)
@@ -244,6 +260,109 @@ namespace RdpTabs
     // live state dot) sit on the LEFT — several at once — and the caption
     // buttons (minimize / restore / close) sit on the right. Pure mouse UI:
     // it does not touch the keyboard or the control's input grab in any way.
+    // Recent-connection history for the start page. Plain text, one entry per
+    // line: server<TAB>user<TAB>lastTicks[<TAB>protectedPassword]. The optional
+    // 4th field is a DPAPI (CurrentUser) encrypted password in base64 — bound to
+    // this Windows user on this machine, NOT portable. NO plaintext passwords.
+    internal static class HistoryStore
+    {
+        public sealed class Entry
+        {
+            public string Server;
+            public string User;
+            public DateTime Last;
+            public string ProtectedPassword;   // DPAPI blob, null = not saved
+        }
+
+        private static readonly string StorePath =
+            System.IO.Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "history.txt");
+
+        public static List<Entry> Load()
+        {
+            var list = new List<Entry>();
+            try
+            {
+                if (File.Exists(StorePath))
+                {
+                    foreach (string line in File.ReadAllLines(StorePath))
+                    {
+                        string[] parts = line.Split('\t');
+                        if (parts.Length < 3) continue;
+                        long ticks;
+                        if (!long.TryParse(parts[2], out ticks)) continue;
+                        list.Add(new Entry
+                        {
+                            Server = parts[0],
+                            User = parts[1],
+                            Last = new DateTime(ticks),
+                            ProtectedPassword = parts.Length > 3 && parts[3].Length > 0 ? parts[3] : null
+                        });
+                    }
+                    list.Sort(delegate(Entry a, Entry b) { return b.Last.CompareTo(a.Last); });
+                }
+            }
+            catch (Exception ex)
+            {
+                Log.W("history load failed: " + ex.Message);
+            }
+            return list;
+        }
+
+        // password = null clears a stored password for that entry.
+        public static void Touch(string server, string user, string password)
+        {
+            try
+            {
+                var list = Load();
+                list.RemoveAll(delegate(Entry e)
+                {
+                    return string.Equals(e.Server, server, StringComparison.OrdinalIgnoreCase);
+                });
+                list.Insert(0, new Entry
+                {
+                    Server = server,
+                    User = user ?? "",
+                    Last = DateTime.Now,
+                    ProtectedPassword = string.IsNullOrEmpty(password) ? null : Encrypt(password)
+                });
+                if (list.Count > 20) list.RemoveRange(20, list.Count - 20);
+                using (var w = new StreamWriter(StorePath, false))
+                    foreach (Entry e in list)
+                        w.WriteLine(e.Server + "\t" + e.User + "\t" + e.Last.Ticks
+                            + (e.ProtectedPassword == null ? "" : "\t" + e.ProtectedPassword));
+            }
+            catch (Exception ex)
+            {
+                Log.W("history save failed: " + ex.Message);
+            }
+        }
+
+        // DPAPI CurrentUser: decryptable only by the same Windows user on the
+        // same machine. Returns null when nothing is stored or decryption fails
+        // (e.g. the file was copied from another account).
+        public static string Decrypt(string protectedBase64)
+        {
+            if (string.IsNullOrEmpty(protectedBase64)) return null;
+            try
+            {
+                return Encoding.UTF8.GetString(ProtectedData.Unprotect(
+                    Convert.FromBase64String(protectedBase64), null, DataProtectionScope.CurrentUser));
+            }
+            catch (Exception ex)
+            {
+                Log.W("password decrypt failed: " + ex.Message);
+                return null;
+            }
+        }
+
+        private static string Encrypt(string password)
+        {
+            byte[] blob = ProtectedData.Protect(
+                Encoding.UTF8.GetBytes(password), null, DataProtectionScope.CurrentUser);
+            return Convert.ToBase64String(blob);
+        }
+    }
+
     // Fullscreen connection bar modeled 1:1 on the native mstsc bar: a dark
     // rounded strip floating at the top with a pin (auto-hide toggle), a
     // connection-quality signal meter fed by the control's
@@ -580,6 +699,9 @@ namespace RdpTabs
         private MenuStrip _menu;
         private readonly Panel _fsPanel;
         private readonly ConnectionBar _bar;
+        private readonly Panel _startPanel;
+        private readonly ListView _historyList;
+        private readonly Label _noHistory;
         private bool _fullscreen;
         private bool _fsTransition;
         private Session _fsSession;
@@ -597,6 +719,10 @@ namespace RdpTabs
             public string LastError;
             public Timer ResizeTimer;
             public bool LoggedIn;
+            public string Server;
+            public string UserName;
+            public string Password;
+            public bool SavePassword;
             public int ResizeRetries;
             public int SessionW, SessionH, SessionScale = 100;
             public int Quality = -1;   // last OnNetworkStatusChanged qualityLevel, -1 = unknown
@@ -615,7 +741,7 @@ namespace RdpTabs
 
             _menu = new MenuStrip();
             var mConn = new ToolStripMenuItem("Connection");
-            var miNew = new ToolStripMenuItem("New...", null, delegate { OpenConnect(null); })
+            var miNew = new ToolStripMenuItem("New...", null, delegate { OpenConnect(null, null, null); })
             {
                 ShortcutKeys = Keys.Control | Keys.N
             };
@@ -623,7 +749,48 @@ namespace RdpTabs
             _menu.Items.Add(mConn);
             // Mouse path: always works, even while the RDP view holds the keyboard.
             _menu.Items.Add(new ToolStripButton("New connection", null,
-                delegate { OpenConnect(null); }));
+                delegate { OpenConnect(null, null, null); }));
+
+            // start page: recent connections, shown while no session is open
+            _startPanel = new Panel { Dock = DockStyle.Fill, Visible = false, BackColor = Color.White };
+            var startHeading = new Label
+            {
+                Text = "Recent connections",
+                Font = new Font("Segoe UI", 12F),
+                ForeColor = Color.FromArgb(31, 31, 31),
+                BackColor = Color.Transparent,
+                Location = new Point(24, 18),
+                AutoSize = true
+            };
+            _historyList = new ListView
+            {
+                View = View.Details,
+                FullRowSelect = true,
+                MultiSelect = false,
+                Dock = DockStyle.Fill
+            };
+            _historyList.Columns.Add("Server", 220);
+            _historyList.Columns.Add("User", 180);
+            _historyList.Columns.Add("Last connected", 160);
+            _historyList.ItemActivate += delegate { OpenSelectedHistory(); };
+            _noHistory = new Label
+            {
+                Text = "No recent connections. Use \"New connection\" to get started.",
+                ForeColor = Color.FromArgb(150, 150, 150),
+                BackColor = Color.Transparent,
+                Location = new Point(24, 76),
+                AutoSize = true
+            };
+            var startInner = new Panel
+            {
+                Dock = DockStyle.Fill,
+                BackColor = Color.White,
+                Padding = new Padding(24, 60, 24, 20)
+            };
+            startInner.Controls.Add(_historyList);
+            _startPanel.Controls.Add(startInner);
+            _startPanel.Controls.Add(startHeading);
+            _startPanel.Controls.Add(_noHistory);
 
             // Moving between monitors of different DPI keeps the logical size, so no
             // Resize event fires; realign the session scale explicitly.
@@ -655,10 +822,11 @@ namespace RdpTabs
                     return;
                 }
             };
-            _bar.NewRequested = delegate { OpenConnect(null); };
+            _bar.NewRequested = delegate { OpenConnect(null, null, null); };
             _bar.MinimizeRequested = delegate { WindowState = FormWindowState.Minimized; };
             _bar.RestoreRequested = delegate { ExitFullscreen(); };   // un-maximize == leave fullscreen
 
+            Controls.Add(_startPanel);
             Controls.Add(_fsPanel);
             Controls.Add(_tabs);
             Controls.Add(_menu);
@@ -671,9 +839,8 @@ namespace RdpTabs
         {
             base.OnShown(e);
             if (_autoServer != null)
-                AddSession(_autoServer, "", "", "");   // command-line auto-connect
-            else
-                OpenConnect(null);
+                AddSession(_autoServer, "", "", "", false);   // command-line auto-connect
+            RefreshStartPage();
         }
 
         // ---- host shortcut: Ctrl+N via GetAsyncKeyState polling ----
@@ -826,6 +993,7 @@ namespace RdpTabs
                 Log.W("fullscreen off");
             }
             finally { _fsTransition = false; }
+            RefreshStartPage();
         }
 
         private void MoveToFullscreen(Session s)
@@ -901,10 +1069,10 @@ namespace RdpTabs
 
         internal void RequestNewConnection()
         {
-            BeginInvoke((MethodInvoker)delegate { OpenConnect(null); });
+            BeginInvoke((MethodInvoker)delegate { OpenConnect(null, null, null); });
         }
 
-        private void OpenConnect(string preset)
+        private void OpenConnect(string presetServer, string presetUser, string presetPassword)
         {
             if (_dialogOpen)
             {
@@ -915,13 +1083,13 @@ namespace RdpTabs
             Log.W("connect dialog opening");
             try
             {
-                using (var dlg = new ConnectForm(preset))
+                using (var dlg = new ConnectForm(presetServer, presetUser, presetPassword))
                 {
                     DialogResult r = dlg.ShowDialog(this);
                     Log.W("connect dialog closed, result=" + r);
                     if (r != DialogResult.OK) return;
                     if (dlg.Server.Length == 0) return;
-                    AddSession(dlg.Server, dlg.UserName, dlg.Password, dlg.Domain);
+                    AddSession(dlg.Server, dlg.UserName, dlg.Password, dlg.Domain, dlg.SavePassword);
                 }
             }
             finally
@@ -930,7 +1098,7 @@ namespace RdpTabs
             }
         }
 
-        private void AddSession(string server, string user, string password, string domain)
+        private void AddSession(string server, string user, string password, string domain, bool savePassword)
         {
             AxRdpClient rdp;
             try
@@ -955,7 +1123,12 @@ namespace RdpTabs
             _tabs.SelectedTab = page;
             var session = new Session { Page = page, Rdp = rdp };
             _sessions.Add(page, session);
+            session.Server = server;
+            session.UserName = user;
+            session.Password = password;
+            session.SavePassword = savePassword;
             RefreshBarChips(true);
+            RefreshStartPage();
 
             // Debounce resizes, then ask the server for a new session resolution.
             session.ResizeTimer = new Timer { Interval = 300 };
@@ -1058,6 +1231,41 @@ namespace RdpTabs
             try { return f(); } catch { return default(T); }
         }
 
+        private void OpenSelectedHistory()
+        {
+            if (_historyList.SelectedItems.Count == 0) return;
+            var e = _historyList.SelectedItems[0].Tag as HistoryStore.Entry;
+            if (e == null) return;
+            string pwd = HistoryStore.Decrypt(e.ProtectedPassword);
+            if (pwd != null)
+                AddSession(e.Server, e.User, pwd, "", true);   // saved password: one-click connect
+            else
+                OpenConnect(e.Server, e.User, null);           // no saved password: ask for it
+        }
+
+        // The start page (recent connections) is visible while no session is open.
+        private void RefreshStartPage()
+        {
+            if (_fullscreen) return;
+            bool show = _sessions.Count == 0;
+            _startPanel.Visible = show;
+            _tabs.Visible = !show;
+            if (!show) return;
+
+            _historyList.Items.Clear();
+            List<HistoryStore.Entry> items = HistoryStore.Load();
+            _noHistory.Visible = items.Count == 0;
+            _historyList.Visible = items.Count > 0;
+            foreach (HistoryStore.Entry e in items)
+            {
+                var it = new ListViewItem(e.Server);
+                it.Tag = e;   // carry the whole entry (incl. protected password) for the double-click handler
+                it.SubItems.Add(e.User);
+                it.SubItems.Add(e.Last.ToString("yyyy-MM-dd HH:mm"));
+                _historyList.Items.Add(it);
+            }
+        }
+
         private static void TrySet(Action a, string name)
         {
             try { a(); }
@@ -1114,6 +1322,7 @@ namespace RdpTabs
                 plain("OnLoginComplete");
                 s.LastError = null;
                 s.LoggedIn = true;
+                HistoryStore.Touch(s.Server, s.UserName, s.SavePassword ? s.Password : null);   // start-page history
                 // Not right now: measured E_UNEXPECTED when called at this instant.
                 ScheduleRemoteSizeUpdate(s, 1000);
             }));
@@ -1266,6 +1475,7 @@ namespace RdpTabs
                 }
                 RefreshBarChips(true);
             }
+            RefreshStartPage();
         }
 
         private void OnTabMouseClick(object sender, MouseEventArgs e)

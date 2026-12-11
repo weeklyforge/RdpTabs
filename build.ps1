@@ -5,7 +5,7 @@ if (-not (Test-Path $csc)) { throw "csc.exe not found at $csc" }
 New-Item -ItemType Directory -Force (Join-Path $PSScriptRoot 'bin') | Out-Null
 & $csc /nologo /target:winexe /platform:x64 /utf8output `
     /out:"$PSScriptRoot\bin\RdpTabs.exe" `
-    /r:System.dll /r:System.Core.dll /r:System.Drawing.dll /r:System.Windows.Forms.dll /r:Microsoft.CSharp.dll `
+    /r:System.dll /r:System.Core.dll /r:System.Drawing.dll /r:System.Windows.Forms.dll /r:Microsoft.CSharp.dll /r:System.Security.dll `
     /win32manifest:"$PSScriptRoot\app.manifest" `
     "$PSScriptRoot\RdpTabs.cs"
 if ($LASTEXITCODE -ne 0) { throw "csc failed with exit code $LASTEXITCODE" }
