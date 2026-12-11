@@ -51,16 +51,27 @@ namespace RdpTabs
             Log.W("==== start ====");
             Log.W("process bits: " + (IntPtr.Size == 8 ? "64-bit" : "32-bit")
                   + "  Is64BitProcess=" + Environment.Is64BitProcess);
-            Application.EnableVisualStyles();
-            Application.SetCompatibleTextRenderingDefault(false);
-            Application.SetUnhandledExceptionMode(UnhandledExceptionMode.CatchException);
-            Application.ThreadException += delegate(object s, System.Threading.ThreadExceptionEventArgs e)
+            try
             {
-                Log.W("ThreadException: " + e.Exception);
-                MessageBox.Show(e.Exception.ToString(), "Unhandled exception",
+                Application.EnableVisualStyles();
+                Application.SetCompatibleTextRenderingDefault(false);
+                Application.SetUnhandledExceptionMode(UnhandledExceptionMode.CatchException);
+                Application.ThreadException += delegate(object s, System.Threading.ThreadExceptionEventArgs e)
+                {
+                    Log.W("ThreadException: " + e.Exception);
+                    MessageBox.Show(e.Exception.ToString(), "Unhandled exception",
+                        MessageBoxButtons.OK, MessageBoxIcon.Error);
+                };
+                Application.Run(new MainForm(args));
+            }
+            catch (Exception ex)
+            {
+                // startup crashes used to die silently here — record them
+                Log.W("FATAL during startup/shutdown: " + ex);
+                MessageBox.Show(ex.ToString(), "RdpTabs startup error",
                     MessageBoxButtons.OK, MessageBoxIcon.Error);
-            };
-            Application.Run(new MainForm(args));
+                throw;
+            }
         }
     }
 
@@ -729,12 +740,13 @@ namespace RdpTabs
         private readonly TabControl _tabs;
         private readonly Timer _statusTimer;
         private readonly string _autoServer;
-        private MenuStrip _menu;
         private readonly Panel _fsPanel;
         private readonly ConnectionBar _bar;
         private readonly Panel _startPanel;
         private readonly ListView _historyList;
         private readonly Label _noHistory;
+        private readonly Dictionary<TabPage, Label> _closeMarks = new Dictionary<TabPage, Label>();
+        private Label _addTabMark;
         private bool _fullscreen;
         private bool _fsTransition;
         private Session _fsSession;
@@ -772,18 +784,6 @@ namespace RdpTabs
             StartPosition = FormStartPosition.CenterScreen;
             Font = new Font("Segoe UI", 9F);
 
-            _menu = new MenuStrip();
-            var mConn = new ToolStripMenuItem("Connection");
-            var miNew = new ToolStripMenuItem("New...", null, delegate { OpenConnect(null, null, null); })
-            {
-                ShortcutKeys = Keys.Control | Keys.N
-            };
-            mConn.DropDownItems.Add(miNew);
-            _menu.Items.Add(mConn);
-            // Mouse path: always works, even while the RDP view holds the keyboard.
-            _menu.Items.Add(new ToolStripButton("New connection", null,
-                delegate { OpenConnect(null, null, null); }));
-
             // start page: recent connections, shown while no session is open
             _startPanel = new Panel { Dock = DockStyle.Fill, Visible = false, BackColor = Color.White };
             var startHeading = new Label
@@ -792,7 +792,7 @@ namespace RdpTabs
                 Font = new Font("Segoe UI", 12F),
                 ForeColor = Color.FromArgb(31, 31, 31),
                 BackColor = Color.Transparent,
-                Location = new Point(24, 18),
+                Location = new Point(0, 12),
                 AutoSize = true
             };
             _historyList = new ListView
@@ -825,22 +825,32 @@ namespace RdpTabs
             _historyList.ContextMenuStrip = historyMenu;
             _noHistory = new Label
             {
-                Text = "No recent connections. Use \"New connection\" to get started.",
+                Text = "No recent connections. Use the \"New connection\" button above to start.",
                 ForeColor = Color.FromArgb(150, 150, 150),
                 BackColor = Color.Transparent,
-                Location = new Point(24, 76),
+                Location = new Point(0, 48),
                 AutoSize = true
             };
             var startInner = new Panel
             {
                 Dock = DockStyle.Fill,
                 BackColor = Color.White,
-                Padding = new Padding(24, 60, 24, 20)
+                Padding = new Padding(24, 56, 24, 20)
             };
             startInner.Controls.Add(_historyList);
+            var newConnBtn = new Button
+            {
+                Text = "New connection",
+                Size = new Size(120, 30),
+                Location = new Point(76, 10),
+                Anchor = AnchorStyles.Top | AnchorStyles.Right,
+                UseVisualStyleBackColor = true
+            };
+            newConnBtn.Click += delegate { OpenConnect(null, null, null); };
+            startInner.Controls.Add(newConnBtn);
+            startInner.Controls.Add(startHeading);
+            startInner.Controls.Add(_noHistory);
             _startPanel.Controls.Add(startInner);
-            _startPanel.Controls.Add(startHeading);
-            _startPanel.Controls.Add(_noHistory);
 
             // Moving between monitors of different DPI keeps the logical size, so no
             // Resize event fires; realign the session scale explicitly.
@@ -852,6 +862,24 @@ namespace RdpTabs
             _tabs = new TabControl { Dock = DockStyle.Fill };
             _tabs.MouseClick += OnTabMouseClick;
 
+            // windowed-mode tab strip overlays: "+" to open a connection at the
+            // right end of the header row, per-tab close marks (menu removed —
+            // it duplicated the New connection entry)
+            _addTabMark = new Label
+            {
+                Text = "+",
+                Font = new Font("Segoe UI", 11F, FontStyle.Bold),
+                ForeColor = Color.FromArgb(90, 90, 90),
+                BackColor = Color.Transparent,
+                Size = new Size(24, 26),
+                TextAlign = ContentAlignment.MiddleCenter,
+                Cursor = Cursors.Hand,
+                Visible = false
+            };
+            _addTabMark.Click += delegate { OpenConnect(null, null, null); };
+            Controls.Add(_addTabMark);
+            _addTabMark.BringToFront();
+
             _statusTimer = new Timer { Interval = 1000 };
             _statusTimer.Tick += delegate { RefreshStatus(); };
             _statusTimer.Start();
@@ -862,13 +890,13 @@ namespace RdpTabs
             _fsPanel = new Panel { Dock = DockStyle.Fill, Visible = false, BackColor = Color.Black };
             _bar = new ConnectionBar();
             _bar.SwitchRequested = delegate(string name) { SwitchFullscreenTo(name); };
-            _bar.CloseActiveRequested = delegate { if (_fsSession != null) CloseSession(_fsSession.Page); };
+            _bar.CloseActiveRequested = delegate { if (_fsSession != null) ConfirmCloseSession(_fsSession.Page); };
             _bar.ChipCloseRequested = delegate(string name)
             {
                 foreach (KeyValuePair<TabPage, Session> kv in _sessions)
                 {
                     if (Convert.ToString(kv.Key.Tag) != name) continue;
-                    CloseSession(kv.Key);
+                    ConfirmCloseSession(kv.Key);
                     return;
                 }
             };
@@ -879,7 +907,6 @@ namespace RdpTabs
             Controls.Add(_startPanel);
             Controls.Add(_fsPanel);
             Controls.Add(_tabs);
-            Controls.Add(_menu);
             Controls.Add(_bar);
             _bar.BringToFront();
             _bar.Visible = false;
@@ -980,6 +1007,7 @@ namespace RdpTabs
         {
             base.OnResize(e);
             if (_bar != null && _bar.Visible) CenterBar();
+            LayoutTabOverlays();
             if (_fsTransition) { _lastWindowState = WindowState; return; }
             if (WindowState == _lastWindowState) return;
             FormWindowState prev = _lastWindowState;
@@ -1002,13 +1030,13 @@ namespace RdpTabs
                 FormBorderStyle = FormBorderStyle.None;
                 WindowState = FormWindowState.Normal;
                 Bounds = Screen.FromControl(this).Bounds;   // cover the taskbar too
-                _menu.Visible = false;
                 _tabs.Visible = false;
                 _fsPanel.Visible = true;
                 MoveToFullscreen(s);
                 _bar.Visible = true;
                 _bar.BringToFront();
                 CenterBar();
+                LayoutTabOverlays();
                 _lastWindowState = FormWindowState.Normal;
                 Log.W("fullscreen on: " + Convert.ToString(s.Page.Tag));
             }
@@ -1035,7 +1063,6 @@ namespace RdpTabs
                 _fsSession = null;
                 _fsPanel.Visible = false;
                 _bar.Visible = false;
-                _menu.Visible = true;
                 _tabs.Visible = true;
                 FormBorderStyle = FormBorderStyle.Sizable;
                 Bounds = _savedBounds;
@@ -1043,6 +1070,7 @@ namespace RdpTabs
                 Log.W("fullscreen off");
             }
             finally { _fsTransition = false; }
+            LayoutTabOverlays();
             RefreshStartPage();
         }
 
@@ -1171,6 +1199,26 @@ namespace RdpTabs
             page.Controls.Add(rdp);
             _tabs.TabPages.Add(page);
             _tabs.SelectedTab = page;
+
+            // per-tab close mark, drawn as an overlay on the header row
+            var closeMark = new Label
+            {
+                Text = "✕",
+                Font = new Font("Segoe UI", 9F),
+                ForeColor = Color.FromArgb(130, 130, 130),
+                BackColor = Color.Transparent,
+                Size = new Size(18, 20),
+                TextAlign = ContentAlignment.MiddleCenter,
+                Cursor = Cursors.Hand,
+                Visible = false
+            };
+            closeMark.Click += delegate { ConfirmCloseSession(page); };
+            closeMark.MouseEnter += delegate { closeMark.ForeColor = Color.FromArgb(196, 43, 28); };
+            closeMark.MouseLeave += delegate { closeMark.ForeColor = Color.FromArgb(130, 130, 130); };
+            Controls.Add(closeMark);
+            closeMark.BringToFront();
+            _closeMarks[page] = closeMark;
+
             var session = new Session { Page = page, Rdp = rdp };
             _sessions.Add(page, session);
             session.Server = server;
@@ -1179,6 +1227,7 @@ namespace RdpTabs
             session.SavePassword = savePassword;
             RefreshBarChips(true);
             RefreshStartPage();
+            LayoutTabOverlays();
 
             // Debounce resizes, then ask the server for a new session resolution.
             session.ResizeTimer = new Timer { Interval = 300 };
@@ -1294,6 +1343,42 @@ namespace RdpTabs
         }
 
         // The start page (recent connections) is visible while no session is open.
+        // windowed-mode overlays: per-tab ✕ and the "+" button after the last tab
+        private void LayoutTabOverlays()
+        {
+            if (_addTabMark == null) return;   // OnResize fires before the overlays exist during construction
+            if (_fullscreen || _sessions.Count == 0 || !_tabs.Visible)
+            {
+                // fullscreen: the connection bar owns the UI; no sessions: the
+                // start page owns it (its "New connection" button)
+                foreach (Label l in _closeMarks.Values) l.Visible = false;
+                _addTabMark.Visible = false;
+                return;
+            }
+            for (int i = 0; i < _tabs.TabPages.Count; i++)
+            {
+                Rectangle r = _tabs.GetTabRect(i);
+                Label mark;
+                _closeMarks.TryGetValue(_tabs.TabPages[i], out mark);
+                if (mark == null) continue;
+                mark.Location = new Point(r.Right - 20, r.Top + (r.Height - mark.Height) / 2);
+                mark.Visible = r.Width > 70;
+            }
+            if (_tabs.TabPages.Count > 0)
+            {
+                Rectangle last = _tabs.GetTabRect(_tabs.TabPages.Count - 1);
+                _addTabMark.Location = new Point(last.Right + 4, last.Top + Math.Max(0, (last.Height - _addTabMark.Height) / 2));
+                _addTabMark.Visible = last.Right + _addTabMark.Width + 10 < _tabs.ClientSize.Width;
+            }
+            else
+            {
+                _addTabMark.Location = new Point(10, 6);
+                _addTabMark.Visible = true;
+            }
+            foreach (Label l in _closeMarks.Values) l.BringToFront();
+            _addTabMark.BringToFront();
+        }
+
         private void RefreshStartPage()
         {
             if (_fullscreen) return;
@@ -1302,6 +1387,7 @@ namespace RdpTabs
             _tabs.Visible = !show;
             if (!show) return;
 
+            LayoutTabOverlays();
             _historyList.Items.Clear();
             List<HistoryStore.Entry> items = HistoryStore.Load();
             _noHistory.Visible = items.Count == 0;
@@ -1556,11 +1642,43 @@ namespace RdpTabs
                 }
                 RefreshBarChips(true);
             }
+            Label mark;
+            if (_closeMarks.TryGetValue(page, out mark))
+            {
+                _closeMarks.Remove(page);
+                Controls.Remove(mark);
+                mark.Dispose();
+            }
             RefreshStartPage();
+            LayoutTabOverlays();
+        }
+
+        private void ConfirmCloseSession(TabPage page)
+        {
+            Session s;
+            if (!_sessions.TryGetValue(page, out s)) return;
+            DialogResult r = MessageBox.Show(this,
+                "Close the session \"" + Convert.ToString(page.Tag) + "\"? The remote connection will be disconnected.",
+                "Confirm close", MessageBoxButtons.YesNo, MessageBoxIcon.Question);
+            if (r != DialogResult.Yes) return;
+            CloseSession(page);
         }
 
         private void OnTabMouseClick(object sender, MouseEventArgs e)
         {
+            if (e.Button == MouseButtons.Middle)
+            {
+                // middle-click closes the tab, like browsers
+                for (int i = 0; i < _tabs.TabPages.Count; i++)
+                {
+                    if (_tabs.GetTabRect(i).Contains(e.Location))
+                    {
+                        ConfirmCloseSession(_tabs.TabPages[i]);
+                        return;
+                    }
+                }
+                return;
+            }
             if (e.Button != MouseButtons.Right) return;
             for (int i = 0; i < _tabs.TabPages.Count; i++)
             {
@@ -1589,9 +1707,11 @@ namespace RdpTabs
                              : "[init]";
 
                 string newText = baseName + "  " + state
-                               + (s.LastError == null ? "" : " - " + s.LastError);
+                               + (s.LastError == null ? "" : " - " + s.LastError) + "  ";
                 if (s.Page.Text != newText) s.Page.Text = newText;
             }
+
+            LayoutTabOverlays();
 
             // A session that reaches "connected" while the shell is maximized
             // goes fullscreen automatically (mstsc behavior).
