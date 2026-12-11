@@ -1,0 +1,38 @@
+name: Release
+
+# Push a tag "v1.2.3" -> build with /version:1.2.3 -> attach bin/RdpTabs.exe
+# to a GitHub Release. The in-app updater reads /repos/<slug>/releases/latest.
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build
+        shell: pwsh
+        env:
+          TAG: ${{ github.ref_name }}
+        run: ./build.ps1 -Version ($env:TAG.TrimStart('v'))
+
+      - name: Verify assembly version matches the tag
+        shell: pwsh
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          $tag = $env:TAG.TrimStart('v')
+          $built = [Reflection.AssemblyName]::GetAssemblyName("$PWD/bin/RdpTabs.exe").Version.ToString(3)
+          Write-Output "tag=$tag built=$built"
+          if ($built -ne $tag) { throw "assembly version $built does not match tag v$tag" }
+
+      - name: Create release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: bin/RdpTabs.exe
+          generate_release_notes: true
