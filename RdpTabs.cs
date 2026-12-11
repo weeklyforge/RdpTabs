@@ -967,6 +967,8 @@ namespace RdpTabs
         private readonly string _autoServer;
         private readonly Panel _fsPanel;
         private readonly ConnectionBarWindow _bar = new ConnectionBarWindow();
+        private NotifyIcon _tray;
+        private bool _forceExit;
         private readonly Panel _startPanel;
         private readonly ListView _historyList;
         private readonly Label _noHistory;
@@ -1120,17 +1122,30 @@ namespace RdpTabs
             _bar.MinimizeRequested = delegate { WindowState = FormWindowState.Minimized; };
             _bar.RestoreRequested = delegate { ExitFullscreen(); };   // un-maximize == leave fullscreen
             Activated += delegate { if (_fullscreen) _bar.Show(); };
-            FormClosed += delegate { _bar.Dispose(); };
+            FormClosed += delegate { _bar.Dispose(); _tray.Dispose(); };
+            // Tray icon: visible only while the window is hidden to the tray.
+            // Note: hiding via Hide() removes the taskbar button too; we never
+            // toggle ShowInTaskbar at runtime because that recreates the form
+            // handle (and every child, including the RDP ActiveX).
+            _tray = new NotifyIcon { Icon = Icon, Text = "RdpTabs", Visible = false };
+            _tray.MouseClick += delegate(object src, MouseEventArgs e)
+            {
+                if (e.Button == MouseButtons.Left) RestoreFromTray();
+            };
+            ContextMenuStrip trayMenu = new ContextMenuStrip();
+            trayMenu.Items.Add("Open", null, delegate { RestoreFromTray(); });
+            trayMenu.Items.Add("Exit", null, delegate { _forceExit = true; Close(); });
+            _tray.ContextMenuStrip = trayMenu;
             FormClosing += delegate(object sender, FormClosingEventArgs e)
             {
+                if (_forceExit) return;                                 // Exit from the tray menu
                 if (e.CloseReason != CloseReason.UserClosing) return;   // never block shutdown / logoff
                 int live = 0;
                 foreach (Session s in _sessions.Values) { if (SafeConnected(s.Ocx) != 0) live++; }
                 if (live == 0) return;
-                DialogResult r = MessageBox.Show(this,
-                    live + " remote session(s) still active. Disconnect all and exit?",
-                    "Confirm exit", MessageBoxButtons.YesNo, MessageBoxIcon.Question);
-                if (r != DialogResult.Yes) e.Cancel = true;
+                DialogResult r = AskCloseAction(live);
+                if (r == DialogResult.No) { e.Cancel = true; HideToTray(); return; }
+                if (r != DialogResult.Yes) e.Cancel = true;   // Cancel keeps everything as-is
             };
 
             Controls.Add(_startPanel);
@@ -1144,6 +1159,68 @@ namespace RdpTabs
             if (_autoServer != null)
                 AddSession(_autoServer, "", "", "", false);   // command-line auto-connect
             RefreshStartPage();
+        }
+
+        // ---- close flow: exit (disconnect all) vs minimize-to-tray ----
+
+        private DialogResult AskCloseAction(int live)
+        {
+            using (Form dlg = new Form())
+            {
+                dlg.Text = "Close RdpTabs";
+                dlg.FormBorderStyle = FormBorderStyle.FixedDialog;
+                dlg.MinimizeBox = false;
+                dlg.MaximizeBox = false;
+                dlg.ShowInTaskbar = false;
+                dlg.StartPosition = FormStartPosition.CenterParent;
+                dlg.ClientSize = new Size(430, 116);
+                dlg.Font = Font;
+
+                Label msg = new Label
+                {
+                    Text = live + " remote session(s) are active.\nWhat should happen on close?",
+                    Location = new Point(14, 14),
+                    Size = new Size(400, 44)
+                };
+                Button bExit = new Button
+                {
+                    Text = "Exit (disconnect all)",
+                    DialogResult = DialogResult.Yes,
+                    Location = new Point(14, 70),
+                    Size = new Size(160, 30)
+                };
+                Button bTray = new Button
+                {
+                    Text = "Minimize to tray",
+                    DialogResult = DialogResult.No,
+                    Location = new Point(182, 70),
+                    Size = new Size(130, 30)
+                };
+                Button bCancel = new Button
+                {
+                    Text = "Cancel",
+                    DialogResult = DialogResult.Cancel,
+                    Location = new Point(320, 70),
+                    Size = new Size(96, 30)
+                };
+                dlg.Controls.AddRange(new Control[] { msg, bExit, bTray, bCancel });
+                dlg.CancelButton = bCancel;
+                return dlg.ShowDialog(this);
+            }
+        }
+
+        private void HideToTray()
+        {
+            _tray.Visible = true;
+            Hide();   // taskbar button goes away with the window; no handle recreation
+        }
+
+        private void RestoreFromTray()
+        {
+            _tray.Visible = false;
+            Show();
+            if (WindowState == FormWindowState.Minimized) WindowState = FormWindowState.Normal;
+            Activate();
         }
 
         // ---- host shortcut: Ctrl+N via GetAsyncKeyState polling ----
