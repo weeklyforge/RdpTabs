@@ -15,6 +15,7 @@
 using System;
 using System.Collections.Generic;
 using System.Drawing;
+using System.Drawing.Drawing2D;
 using System.IO;
 using System.Runtime.InteropServices;
 using System.Windows.Forms;
@@ -238,11 +239,178 @@ namespace RdpTabs
         }
     }
 
+    // Fullscreen connection bar modeled after the native mstsc bar: a dark
+    // rounded strip floating at the top of the screen. Session tabs (with a
+    // live state dot) sit on the LEFT — several at once — and the caption
+    // buttons (minimize / restore / close) sit on the right. Pure mouse UI:
+    // it does not touch the keyboard or the control's input grab in any way.
+    internal sealed class ConnectionBar : Panel
+    {
+        public sealed class ChipInfo
+        {
+            public string Name;
+            public int State;      // 0 disconnected, 1 connected, 2 connecting
+            public bool Active;
+        }
+
+        public Action<string> SwitchRequested;
+        public Action CloseActiveRequested;       // caption ✕: close the session on screen
+        public Action<string> ChipCloseRequested; // tab right-click: close that session
+        public Action NewRequested;
+        public Action MinimizeRequested;
+        public Action RestoreRequested;
+
+        private static readonly Color BarBack = Color.FromArgb(32, 32, 32);
+        private static readonly Color ChipBack = Color.FromArgb(58, 58, 58);
+        private static readonly Color ChipActive = Color.FromArgb(86, 86, 86);
+        private static readonly Color ChipInk = Color.FromArgb(235, 235, 235);
+        private static readonly Color GlyphInk = Color.FromArgb(230, 230, 230);
+        private static readonly Color DotOn = Color.FromArgb(122, 200, 90);
+        private static readonly Color DotConnecting = Color.FromArgb(230, 190, 80);
+        private static readonly Color DotOff = Color.FromArgb(150, 150, 150);
+        private static readonly Font GlyphFont = new Font("Segoe MDL2 Assets", 9F);
+
+        private readonly List<Control> _chips = new List<Control>();
+        private Button _btnMin;
+        private Button _btnRestore;
+        private Button _btnClose;
+
+        public ConnectionBar()
+        {
+            BackColor = BarBack;
+            Height = 40;
+
+            _btnMin = CaptionButton(0xE921, delegate { if (MinimizeRequested != null) MinimizeRequested(); }, false);
+            _btnRestore = CaptionButton(0xE923, delegate { if (RestoreRequested != null) RestoreRequested(); }, false);
+            _btnClose = CaptionButton(0xE8BB, delegate { if (CloseActiveRequested != null) CloseActiveRequested(); }, true);
+            Controls.Add(_btnMin);
+            Controls.Add(_btnRestore);
+            Controls.Add(_btnClose);
+        }
+
+        private Button CaptionButton(int glyph, EventHandler onClick, bool danger)
+        {
+            var b = new Button
+            {
+                FlatStyle = FlatStyle.Flat,
+                Size = new Size(40, 28),
+                Font = GlyphFont,
+                Text = char.ConvertFromUtf32(glyph),
+                ForeColor = GlyphInk,
+                BackColor = BarBack,
+                TabStop = false
+            };
+            b.FlatAppearance.BorderSize = 0;
+            b.FlatAppearance.MouseOverBackColor = danger ? Color.FromArgb(196, 43, 28) : Color.FromArgb(62, 62, 62);
+            b.Click += onClick;
+            return b;
+        }
+
+        // Rebuilds the left-side tab chips. Cheap change-detection happens in the
+        // owner (signature string), so this runs only when something really changed.
+        public void SetChips(IList<ChipInfo> chips)
+        {
+            foreach (Control c in _chips)
+            {
+                Controls.Remove(c);
+                c.Dispose();
+            }
+            _chips.Clear();
+
+            int x = 14;
+            foreach (ChipInfo c in chips)
+            {
+                int w = 26 + TextRenderer.MeasureText(c.Name, Font).Width;
+                var chip = new Button
+                {
+                    Text = c.Name,
+                    FlatStyle = FlatStyle.Flat,
+                    Size = new Size(w, 26),
+                    Location = new Point(x, 7),
+                    BackColor = c.Active ? ChipActive : ChipBack,
+                    ForeColor = ChipInk,
+                    TextAlign = ContentAlignment.MiddleLeft,
+                    Padding = new Padding(20, 0, 6, 0),
+                    TabStop = false,
+                    UseVisualStyleBackColor = false
+                };
+                chip.FlatAppearance.BorderSize = 0;
+                chip.FlatAppearance.MouseOverBackColor = ChipActive;
+
+                var dot = new Panel { Size = new Size(8, 8), Location = new Point(8, 9), BackColor = DotFor(c.State) };
+                chip.Controls.Add(dot);
+
+                string name = c.Name;
+                chip.Click += delegate { if (SwitchRequested != null) SwitchRequested(name); };
+                var menu = new ContextMenuStrip();
+                menu.Items.Add("Close", null, delegate { if (ChipCloseRequested != null) ChipCloseRequested(name); });
+                chip.ContextMenuStrip = menu;
+
+                Controls.Add(chip);
+                _chips.Add(chip);
+                x += w + 6;
+            }
+
+            var plus = new Button
+            {
+                Text = "+",
+                FlatStyle = FlatStyle.Flat,
+                Size = new Size(34, 26),
+                Location = new Point(x, 7),
+                BackColor = BarBack,
+                ForeColor = ChipInk,
+                TabStop = false,
+                UseVisualStyleBackColor = false
+            };
+            plus.FlatAppearance.BorderSize = 0;
+            plus.FlatAppearance.MouseOverBackColor = ChipActive;
+            plus.Click += delegate { if (NewRequested != null) NewRequested(); };
+            Controls.Add(plus);
+            _chips.Add(plus);
+            x += 34 + 8;
+
+            Width = x + 118;   // room for the three caption buttons at the right edge
+            _btnMin.Location = new Point(Width - 126, 6);
+            _btnRestore.Location = new Point(Width - 86, 6);
+            _btnClose.Location = new Point(Width - 46, 6);
+        }
+
+        private static Color DotFor(int state)
+        {
+            return state == 1 ? DotOn : state == 2 ? DotConnecting : DotOff;
+        }
+
+        protected override void OnResize(EventArgs e)
+        {
+            base.OnResize(e);
+            Region = new Region(RoundedRegion(Width, Height, 12));
+        }
+
+        private static GraphicsPath RoundedRegion(int w, int h, int r)
+        {
+            var p = new GraphicsPath();
+            p.AddArc(0, 0, 2 * r, 2 * r, 180, 90);
+            p.AddArc(w - 2 * r - 1, 0, 2 * r, 2 * r, 270, 90);
+            p.AddArc(w - 2 * r - 1, h - 2 * r - 1, 2 * r, 2 * r, 0, 90);
+            p.AddArc(0, h - 2 * r - 1, 2 * r, 2 * r, 90, 90);
+            p.CloseFigure();
+            return p;
+        }
+    }
+
     internal sealed class MainForm : Form
     {
         private readonly TabControl _tabs;
         private readonly Timer _statusTimer;
         private readonly string _autoServer;
+        private MenuStrip _menu;
+        private readonly Panel _fsPanel;
+        private readonly ConnectionBar _bar;
+        private bool _fullscreen;
+        private bool _fsTransition;
+        private Session _fsSession;
+        private Rectangle _savedBounds;
+        private string _chipSig;
 
         // One live RDP session = one tab. Holds the OCX, its event cookies and
         // the last error reported by the control.
@@ -268,17 +436,18 @@ namespace RdpTabs
             Text = "RdpTabs prototype (WinForms + TabControl + RDP ActiveX)";
             ClientSize = new Size(1100, 700);
             StartPosition = FormStartPosition.CenterScreen;
+            Font = new Font("Segoe UI", 9F);
 
-            var menu = new MenuStrip();
+            _menu = new MenuStrip();
             var mConn = new ToolStripMenuItem("Connection");
             var miNew = new ToolStripMenuItem("New...", null, delegate { OpenConnect(null); })
             {
                 ShortcutKeys = Keys.Control | Keys.N
             };
             mConn.DropDownItems.Add(miNew);
-            menu.Items.Add(mConn);
+            _menu.Items.Add(mConn);
             // Mouse path: always works, even while the RDP view holds the keyboard.
-            menu.Items.Add(new ToolStripButton("New connection", null,
+            _menu.Items.Add(new ToolStripButton("New connection", null,
                 delegate { OpenConnect(null); }));
 
             // Moving between monitors of different DPI keeps the logical size, so no
@@ -298,8 +467,29 @@ namespace RdpTabs
             _shortcutTimer = new Timer();
             StartShortcutTimer();
 
+            _fsPanel = new Panel { Dock = DockStyle.Fill, Visible = false, BackColor = Color.Black };
+            _bar = new ConnectionBar();
+            _bar.SwitchRequested = delegate(string name) { SwitchFullscreenTo(name); };
+            _bar.CloseActiveRequested = delegate { if (_fsSession != null) CloseSession(_fsSession.Page); };
+            _bar.ChipCloseRequested = delegate(string name)
+            {
+                foreach (KeyValuePair<TabPage, Session> kv in _sessions)
+                {
+                    if (Convert.ToString(kv.Key.Tag) != name) continue;
+                    CloseSession(kv.Key);
+                    return;
+                }
+            };
+            _bar.NewRequested = delegate { OpenConnect(null); };
+            _bar.MinimizeRequested = delegate { WindowState = FormWindowState.Minimized; };
+            _bar.RestoreRequested = delegate { ExitFullscreen(); };   // un-maximize == leave fullscreen
+
+            Controls.Add(_fsPanel);
             Controls.Add(_tabs);
-            Controls.Add(menu);
+            Controls.Add(_menu);
+            Controls.Add(_bar);
+            _bar.BringToFront();
+            _bar.Visible = false;
         }
 
         protected override void OnShown(EventArgs e)
@@ -352,6 +542,7 @@ namespace RdpTabs
             bool nDown = (GetAsyncKeyState((int)Keys.N) & 0x8000) != 0;
             if (++_pollTicks <= 40)   // temporary heartbeat for the first 2 seconds
                 Log.W(string.Format("poll tick {0}: nDown={1}", _pollTicks, nDown));
+
             if (!nDown)
             {
                 _nWasDown = false;
@@ -374,6 +565,148 @@ namespace RdpTabs
             if (_dialogOpen) return;
             Log.W("shortcut poll: Ctrl+N, opening dialog");
             RequestNewConnection();
+        }
+
+        // ---- fullscreen, mstsc style: maximize == fullscreen ----
+        // Entering is driven by the window state transition (see OnResize), not by
+        // a key or menu command. FormBorderStyle=None while WindowState stays
+        // Maximized covers the whole screen including the taskbar.
+
+        private Session ActiveSession
+        {
+            get
+            {
+                return _tabs.SelectedTab != null && _sessions.ContainsKey(_tabs.SelectedTab)
+                    ? _sessions[_tabs.SelectedTab]
+                    : null;
+            }
+        }
+
+        private FormWindowState _lastWindowState = FormWindowState.Normal;
+
+        protected override void OnResize(EventArgs e)
+        {
+            base.OnResize(e);
+            if (_bar != null && _bar.Visible) CenterBar();
+            if (_fsTransition) { _lastWindowState = WindowState; return; }
+            if (WindowState == _lastWindowState) return;
+            FormWindowState prev = _lastWindowState;
+            _lastWindowState = WindowState;
+            if (WindowState == FormWindowState.Maximized && prev == FormWindowState.Normal && !_fullscreen)
+                EnterFullscreen();                    // maximize == go fullscreen (mstsc style)
+        }
+
+        private void EnterFullscreen()
+        {
+            if (_fullscreen || _fsTransition) return;
+            Session s = ActiveSession;
+            if (s == null) return;   // plain maximized window: nothing to full-screen yet
+            _fsTransition = true;
+            try
+            {
+                _fullscreen = true;
+                _fsSession = s;
+                _savedBounds = RestoreBounds;
+                FormBorderStyle = FormBorderStyle.None;
+                WindowState = FormWindowState.Normal;
+                Bounds = Screen.FromControl(this).Bounds;   // cover the taskbar too
+                _menu.Visible = false;
+                _tabs.Visible = false;
+                _fsPanel.Visible = true;
+                MoveToFullscreen(s);
+                _bar.Visible = true;
+                _bar.BringToFront();
+                CenterBar();
+                _lastWindowState = FormWindowState.Normal;
+                Log.W("fullscreen on: " + Convert.ToString(s.Page.Tag));
+            }
+            finally { _fsTransition = false; }
+        }
+
+        private void ExitFullscreen()
+        {
+            if (!_fullscreen || _fsTransition) return;
+            _fsTransition = true;
+            try
+            {
+                _fullscreen = false;
+                if (_fsSession != null && _sessions.ContainsValue(_fsSession))
+                {
+                    ReturnToTab(_fsSession);
+                    _tabs.SelectedTab = _fsSession.Page;
+                }
+                _fsSession = null;
+                _fsPanel.Visible = false;
+                _bar.Visible = false;
+                _menu.Visible = true;
+                _tabs.Visible = true;
+                FormBorderStyle = FormBorderStyle.Sizable;
+                Bounds = _savedBounds;
+                _lastWindowState = FormWindowState.Normal;
+                Log.W("fullscreen off");
+            }
+            finally { _fsTransition = false; }
+        }
+
+        private void MoveToFullscreen(Session s)
+        {
+            if (s.Rdp.Parent != _fsPanel)
+            {
+                _fsPanel.Controls.Add(s.Rdp);   // re-parent: same trick native mstsc uses
+                s.Rdp.Dock = DockStyle.Fill;
+            }
+            s.Rdp.Focus();
+            RefreshBarChips(true);
+        }
+
+        private void ReturnToTab(Session s)
+        {
+            s.Page.Controls.Add(s.Rdp);
+            s.Rdp.Dock = DockStyle.Fill;
+        }
+
+        private void SwitchFullscreenTo(string name)
+        {
+            foreach (KeyValuePair<TabPage, Session> kv in _sessions)
+            {
+                if (Convert.ToString(kv.Key.Tag) != name) continue;
+                Session s = kv.Value;
+                if (_fsSession != null && _fsSession != s && _sessions.ContainsValue(_fsSession))
+                    ReturnToTab(_fsSession);
+                _fsSession = s;
+                MoveToFullscreen(s);
+                return;
+            }
+        }
+
+        private void CenterBar()
+        {
+            _bar.Left = Math.Max(0, (ClientSize.Width - _bar.Width) / 2);
+            _bar.Top = 2;
+        }
+
+        private void RefreshBarChips(bool force)
+        {
+            var chips = new List<ConnectionBar.ChipInfo>();
+            var sig = new System.Text.StringBuilder();
+            foreach (KeyValuePair<TabPage, Session> kv in _sessions)
+            {
+                Session s = kv.Value;
+                int state = SafeConnected(s.Ocx);
+                bool active = _fullscreen && s == _fsSession;
+                chips.Add(new ConnectionBar.ChipInfo
+                {
+                    Name = Convert.ToString(kv.Key.Tag),
+                    State = state,
+                    Active = active
+                });
+                sig.Append(kv.Key.Tag).Append(':').Append(state).Append(active ? '*' : ' ').Append('|');
+            }
+            string text = sig.ToString();
+            if (!force && text == _chipSig) return;
+            _chipSig = text;
+            _bar.SetChips(chips);
+            CenterBar();
         }
 
         private bool _dialogOpen;
@@ -434,6 +767,7 @@ namespace RdpTabs
             _tabs.SelectedTab = page;
             var session = new Session { Page = page, Rdp = rdp };
             _sessions.Add(page, session);
+            RefreshBarChips(true);
 
             // Debounce resizes, then ask the server for a new session resolution.
             session.ResizeTimer = new Timer { Interval = 300 };
@@ -711,10 +1045,30 @@ namespace RdpTabs
             }
 
             _sessions.Remove(page);
-            page.Controls.Remove(s.Rdp);
+            if (s.Rdp.Parent != null) s.Rdp.Parent.Controls.Remove(s.Rdp);   // may live in the fullscreen panel
             ((IDisposable)s.Rdp).Dispose();
             _tabs.TabPages.Remove(page);
             page.Dispose();
+
+            if (_fullscreen)
+            {
+                if (_fsSession == s)
+                {
+                    _fsSession = null;
+                    Session next = null;
+                    foreach (KeyValuePair<TabPage, Session> kv in _sessions) { next = kv.Value; break; }
+                    if (next != null)
+                    {
+                        _fsSession = next;
+                        MoveToFullscreen(next);
+                    }
+                    else
+                    {
+                        ExitFullscreen();
+                    }
+                }
+                RefreshBarChips(true);
+            }
         }
 
         private void OnTabMouseClick(object sender, MouseEventArgs e)
@@ -750,6 +1104,16 @@ namespace RdpTabs
                                + (s.LastError == null ? "" : " - " + s.LastError);
                 if (s.Page.Text != newText) s.Page.Text = newText;
             }
+
+            // A session that reaches "connected" while the shell is maximized
+            // goes fullscreen automatically (mstsc behavior).
+            if (!_fullscreen && WindowState == FormWindowState.Maximized
+                && ActiveSession != null && SafeConnected(ActiveSession.Ocx) == 1)
+            {
+                EnterFullscreen();
+            }
+
+            if (_fullscreen) RefreshBarChips(false);
         }
     }
 }
