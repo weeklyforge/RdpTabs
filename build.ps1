@@ -13,6 +13,7 @@ Set-Content -Path (Join-Path $PSScriptRoot 'bin\Version.cs') `
     /r:System.dll /r:System.Core.dll /r:System.Drawing.dll /r:System.Windows.Forms.dll /r:Microsoft.CSharp.dll /r:System.Security.dll `
     /win32manifest:"$PSScriptRoot\app.manifest" `
     /win32icon:"$PSScriptRoot\app.ico" `
+    "$PSScriptRoot\bin\Version.cs" `
     "$PSScriptRoot\RdpTabs.cs"
 if ($LASTEXITCODE -ne 0) { throw "csc failed with exit code $LASTEXITCODE" }
 Get-Item (Join-Path $PSScriptRoot 'bin\RdpTabs.exe') | Select-Object FullName, Length, LastWriteTime

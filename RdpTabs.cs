@@ -1192,7 +1192,7 @@ namespace RdpTabs
         // compares with the assembly version and self-replaces via rename:
         // a running exe cannot be overwritten, but it CAN be renamed.
 
-        private const string RepoSlug = "fetaoily/RdpTabs";
+        private const string RepoSlug = "weeklyforge/RdpTabs";
 
         private static string AppVersion()
         {
