@@ -31,8 +31,24 @@ jobs:
           Write-Output "tag=$tag built=$built"
           if ($built -ne $tag) { throw "assembly version $built does not match tag v$tag" }
 
+      - name: Collect release notes from commit subjects
+        shell: pwsh
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          # generate_release_notes only lists PRs; this repo pushes commits
+          # straight to master, so build the notes from commit subjects.
+          $prev = git describe --tags --abbrev=0 "$($env:TAG)^" 2>$null
+          if ($LASTEXITCODE -ne 0) { $prev = $null }
+          if ($prev) { $log = git log "$prev..$($env:TAG)" --format='- %s' }
+          else { $log = git log --format='- %s' }
+          Set-Content -Path release-notes.md -Value ($log -join "`r`n")
+          Write-Output "--- release notes ---"
+          Write-Output ($log -join "`r`n")
+
       - name: Create release
         uses: softprops/action-gh-release@v2
         with:
           files: bin/RdpTabs.exe
+          body_path: release-notes.md
           generate_release_notes: true
