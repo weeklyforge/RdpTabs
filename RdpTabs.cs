@@ -143,62 +143,98 @@ namespace RdpTabs
         public string Password { get { return _password.Text; } }
         public string Domain { get { return _domain.Text.Trim(); } }
 
+        private static readonly Color Ink = Color.FromArgb(31, 31, 31);
+        private static readonly Color SecondaryInk = Color.FromArgb(96, 96, 96);
+        private static readonly Color HintInk = Color.FromArgb(150, 150, 150);
+        private static readonly Color Divider = Color.FromArgb(229, 229, 229);
+
         public ConnectForm(string presetServer)
         {
             Text = "New RDP Connection";
             FormBorderStyle = FormBorderStyle.FixedDialog;
             MaximizeBox = false;
             MinimizeBox = false;
+            ShowInTaskbar = false;
+            ShowIcon = false;
             StartPosition = FormStartPosition.CenterParent;
-            ClientSize = new Size(380, 200);
+            Font = new Font("Segoe UI", 9F);
+            AutoScaleMode = AutoScaleMode.Dpi;
+            BackColor = Color.White;
+            ClientSize = new Size(440, 284);
 
-            var table = new TableLayoutPanel
+            Controls.Add(new Label
             {
-                Dock = DockStyle.Fill,
-                ColumnCount = 2,
-                RowCount = 4,
-                Padding = new Padding(10)
-            };
-            table.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 90));
-            table.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+                Text = "Connect to a remote desktop",
+                Font = new Font("Segoe UI", 12F),
+                ForeColor = Ink,
+                BackColor = Color.Transparent,
+                Location = new Point(20, 16),
+                AutoSize = true
+            });
 
-            _server = new TextBox { Text = presetServer ?? "" };
-            _user = new TextBox();
-            _password = new TextBox { UseSystemPasswordChar = true };
-            _domain = new TextBox();
+            _server = MakeField("Server", 66, presetServer ?? "", 0);
+            _user = MakeField("User name", 108, "", 1);
+            _password = MakeField("Password", 150, "", 2);
+            _password.UseSystemPasswordChar = true;
+            _domain = MakeField("Domain", 192, "", 3);
 
-            AddRow(table, "Server", _server, 0);
-            AddRow(table, "User", _user, 1);
-            AddRow(table, "Password", _password, 2);
-            AddRow(table, "Domain", _domain, 3);
-
-            var ok = new Button { Text = "Connect", DialogResult = DialogResult.OK };
-            var cancel = new Button { Text = "Cancel", DialogResult = DialogResult.Cancel };
-            var flow = new FlowLayoutPanel
+            Controls.Add(new Label
             {
-                FlowDirection = FlowDirection.RightToLeft,
-                Dock = DockStyle.Bottom,
-                Padding = new Padding(10)
+                Text = "host or host:port (3389 by default)",
+                Font = new Font("Segoe UI", 8.25F),
+                ForeColor = HintInk,
+                BackColor = Color.Transparent,
+                Location = new Point(122, 93),
+                AutoSize = true
+            });
+
+            var connect = new Button
+            {
+                Text = "Connect",
+                DialogResult = DialogResult.OK,
+                Location = new Point(226, 238),
+                Size = new Size(92, 30),
+                TabIndex = 4,
+                UseVisualStyleBackColor = true
             };
-            flow.Controls.Add(cancel);
-            flow.Controls.Add(ok);
-            AcceptButton = ok;
+            var cancel = new Button
+            {
+                Text = "Cancel",
+                DialogResult = DialogResult.Cancel,
+                Location = new Point(326, 238),
+                Size = new Size(92, 30),
+                TabIndex = 5,
+                UseVisualStyleBackColor = true
+            };
+            Controls.Add(connect);
+            Controls.Add(cancel);
+            AcceptButton = connect;
             CancelButton = cancel;
 
-            Controls.Add(table);
-            Controls.Add(flow);
+            Controls.Add(new Label { Location = new Point(20, 224), Size = new Size(398, 1), BackColor = Divider });
         }
 
-        private static void AddRow(TableLayoutPanel table, string label, Control input, int row)
+        private TextBox MakeField(string label, int y, string text, int tabIndex)
         {
-            table.RowStyles.Add(new RowStyle(SizeType.Absolute, 34));
-            table.Controls.Add(new Label
+            Controls.Add(new Label
             {
                 Text = label,
-                TextAlign = ContentAlignment.MiddleLeft,
-                Dock = DockStyle.Fill
-            }, 0, row);
-            table.Controls.Add(input, 1, row);
+                ForeColor = SecondaryInk,
+                BackColor = Color.Transparent,
+                Location = new Point(20, y + 6),
+                Size = new Size(92, 20),
+                TextAlign = ContentAlignment.MiddleRight,
+                TabIndex = tabIndex
+            });
+            var box = new TextBox
+            {
+                Text = text,
+                Location = new Point(122, y),
+                Size = new Size(298, 25),
+                TabIndex = tabIndex
+            };
+            Controls.Add(box);
+            return box;
         }
     }
 
@@ -219,6 +255,8 @@ namespace RdpTabs
             public string LastError;
             public Timer ResizeTimer;
             public bool LoggedIn;
+            public int ResizeRetries;
+            public int SessionW, SessionH, SessionScale = 100;
         }
 
         private readonly Dictionary<TabPage, Session> _sessions = new Dictionary<TabPage, Session>();
@@ -239,6 +277,16 @@ namespace RdpTabs
             };
             mConn.DropDownItems.Add(miNew);
             menu.Items.Add(mConn);
+            // Mouse path: always works, even while the RDP view holds the keyboard.
+            menu.Items.Add(new ToolStripButton("New connection", null,
+                delegate { OpenConnect(null); }));
+
+            // Moving between monitors of different DPI keeps the logical size, so no
+            // Resize event fires; realign the session scale explicitly.
+            DpiChanged += delegate(object sender, DpiChangedEventArgs e)
+            {
+                foreach (Session s in _sessions.Values) ScheduleRemoteSizeUpdate(s, 300);
+            };
 
             _tabs = new TabControl { Dock = DockStyle.Fill };
             _tabs.MouseClick += OnTabMouseClick;
@@ -246,6 +294,9 @@ namespace RdpTabs
             _statusTimer = new Timer { Interval = 1000 };
             _statusTimer.Tick += delegate { RefreshStatus(); };
             _statusTimer.Start();
+
+            _shortcutTimer = new Timer();
+            StartShortcutTimer();
 
             Controls.Add(_tabs);
             Controls.Add(menu);
@@ -260,13 +311,101 @@ namespace RdpTabs
                 OpenConnect(null);
         }
 
+        // ---- host shortcut: Ctrl+N via GetAsyncKeyState polling ----
+        // Why polling: every event-driven mechanism failed or conflicted here
+        // (all measured 2026-12-11):
+        //   * IMessageFilter: bypassed while the OLE control is UI-active — its
+        //     TranslateAccelerator eats keydowns before thread filters run.
+        //   * managed thread WH_KEYBOARD hook: froze the app on the first key.
+        //   * RegisterRawInputDevices: keyboard raw-input registration is
+        //     process-level, last call wins — our sink replaced the RDP
+        //     control's own grab and Win / Win+R forwarding broke.
+        // The control must own the keyboard raw-input registration, so the host
+        // shortcut polls global key state instead: no hooks, no filters, no
+        // registration, works in every focus phase. 50 ms UI-thread timer.
+        private const int VkControl = 0x11;
+        private const int VkMenu = 0x12;
+        private readonly Timer _shortcutTimer;
+        private bool _nWasDown;
+
+        [DllImport("user32.dll")]
+        private static extern short GetAsyncKeyState(int vKey);
+        [DllImport("user32.dll")]
+        private static extern IntPtr GetForegroundWindow();
+        [DllImport("user32.dll")]
+        private static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint processId);
+        [DllImport("kernel32.dll")]
+        private static extern uint GetCurrentThreadId();
+
+        private void StartShortcutTimer()
+        {
+            _shortcutTimer.Interval = 50;
+            _shortcutTimer.Tick += delegate { CheckShortcut(); };
+            _shortcutTimer.Start();
+            Log.W("shortcut poll timer started (50ms)");
+        }
+
+        private static int _pollTicks;
+
+        private void CheckShortcut()
+        {
+            bool nDown = (GetAsyncKeyState((int)Keys.N) & 0x8000) != 0;
+            if (++_pollTicks <= 40)   // temporary heartbeat for the first 2 seconds
+                Log.W(string.Format("poll tick {0}: nDown={1}", _pollTicks, nDown));
+            if (!nDown)
+            {
+                _nWasDown = false;
+                return;
+            }
+            if (_nWasDown) return;   // held or auto-repeat: fire once per press
+            _nWasDown = true;
+
+            bool ctrl = (GetAsyncKeyState(VkControl) & 0x8000) != 0;
+            bool alt = (GetAsyncKeyState(VkMenu) & 0x8000) != 0;
+            if (!ctrl || alt) return;   // plain typing stays out of the log
+
+            IntPtr fg = GetForegroundWindow();
+            uint pid = 0;
+            uint fgThread = fg == IntPtr.Zero ? 0 : GetWindowThreadProcessId(fg, out pid);
+            int ourPid = System.Diagnostics.Process.GetCurrentProcess().Id;
+            Log.W(string.Format("poll: Ctrl+N fgThread={0} fgPid={1} ourPid={2} dialogOpen={3}",
+                fgThread, pid, ourPid, _dialogOpen));
+            if (fg == IntPtr.Zero || pid != ourPid) return;   // foreground must be one of our windows (any thread)
+            if (_dialogOpen) return;
+            Log.W("shortcut poll: Ctrl+N, opening dialog");
+            RequestNewConnection();
+        }
+
+        private bool _dialogOpen;
+
+        internal void RequestNewConnection()
+        {
+            BeginInvoke((MethodInvoker)delegate { OpenConnect(null); });
+        }
+
         private void OpenConnect(string preset)
         {
-            using (var dlg = new ConnectForm(preset))
+            if (_dialogOpen)
             {
-                if (dlg.ShowDialog(this) != DialogResult.OK) return;
-                if (dlg.Server.Length == 0) return;
-                AddSession(dlg.Server, dlg.UserName, dlg.Password, dlg.Domain);
+                Log.W("open dialog requested but one is already up (ignored)");
+                return;
+            }
+            _dialogOpen = true;
+            Log.W("connect dialog opening");
+            try
+            {
+                using (var dlg = new ConnectForm(preset))
+                {
+                    DialogResult r = dlg.ShowDialog(this);
+                    Log.W("connect dialog closed, result=" + r);
+                    if (r != DialogResult.OK) return;
+                    if (dlg.Server.Length == 0) return;
+                    AddSession(dlg.Server, dlg.UserName, dlg.Password, dlg.Domain);
+                }
+            }
+            finally
+            {
+                _dialogOpen = false;
             }
         }
 
@@ -299,7 +438,7 @@ namespace RdpTabs
             // Debounce resizes, then ask the server for a new session resolution.
             session.ResizeTimer = new Timer { Interval = 300 };
             session.ResizeTimer.Tick += delegate { session.ResizeTimer.Stop(); UpdateRemoteSize(session); };
-            rdp.Resize += delegate { session.ResizeTimer.Stop(); session.ResizeTimer.Start(); };
+            rdp.Resize += delegate { ScheduleRemoteSizeUpdate(session, 300); };
 
             // Two-phase: wait for the tab to be truly shown & visible before Connect.
             // RDP ActiveX refuses to connect if it (or its parent page) is not
@@ -344,6 +483,13 @@ namespace RdpTabs
                     if (user.Length > 0) ocx.UserName = user;
                     if (domain.Length > 0) ocx.Domain = domain;
 
+                    // Log the raw defaults before we touch them (evidence for the docs).
+                    Log.W(string.Format("defaults '{0}': KeyboardHookMode={1} EnableCredSspSupport={2} AuthenticationLevel={3}",
+                        server,
+                        SafeGet(delegate { return (object)ocx.SecuredSettings.KeyboardHookMode; }),
+                        SafeGet(delegate { return (object)ocx.AdvancedSettings2.EnableCredSspSupport; }),
+                        SafeGet(delegate { return (object)ocx.AdvancedSettings2.AuthenticationLevel; })));
+
                     // Match mstsc defaults: give the control a desktop size.
                     TrySet(delegate { ocx.DesktopWidth = Math.Max(800, rdp.Width); }, "DesktopWidth");
                     TrySet(delegate { ocx.DesktopHeight = Math.Max(600, rdp.Height); }, "DesktopHeight");
@@ -354,6 +500,10 @@ namespace RdpTabs
                     // enablecredsspsupport:i:1). Without it an NLA-only server rejects
                     // the connection with reason 2825 "requires NLA ... not supported".
                     TrySet(delegate { ocx.AdvancedSettings2.EnableCredSspSupport = true; }, "EnableCredSspSupport");
+                    // Measured 2026-12-11: with the default mode (2) the Win key and
+                    // Win+R stay on the local machine in windowed mode. Mode 1 asks
+                    // the control to take those combinations and forward them.
+                    TrySet(delegate { ocx.SecuredSettings.KeyboardHookMode = 1; }, "KeyboardHookMode=1");
                     if (password.Length > 0)
                         TrySet(delegate { ocx.AdvancedSettings2.ClearTextPassword = password; }, "ClearTextPassword");
 
@@ -437,11 +587,14 @@ namespace RdpTabs
                 plain("OnLoginComplete");
                 s.LastError = null;
                 s.LoggedIn = true;
-                UpdateRemoteSize(s);   // align the session with the current window size
+                // Not right now: measured E_UNEXPECTED when called at this instant.
+                ScheduleRemoteSizeUpdate(s, 1000);
             }));
             Hook(s, DispidOnRemoteDesktopSizeChange, new Action<int, int>(delegate(int w, int h)
             {
                 log("event OnRemoteDesktopSizeChange " + w + "x" + h);
+                s.SessionW = w;
+                s.SessionH = h;
             }));
             Hook(s, DispidOnDisconnected, onDisconnected);
             Hook(s, DispidOnFatalError, new Action<int>(delegate(int c) { code("OnFatalError", c); }));
@@ -458,6 +611,13 @@ namespace RdpTabs
         // does). Measured on this machine: mstscax draws the session 1:1 in
         // physical pixels, so hand it the monitor's DPI scale as well (the scaled
         // path is not verified yet; it is a no-op on a 100% monitor).
+        private static void ScheduleRemoteSizeUpdate(Session s, int delayMs)
+        {
+            s.ResizeTimer.Interval = delayMs;
+            s.ResizeTimer.Stop();
+            s.ResizeTimer.Start();
+        }
+
         private static void UpdateRemoteSize(Session s)
         {
             try
@@ -467,13 +627,34 @@ namespace RdpTabs
                 int lw = s.Rdp.ClientSize.Width, lh = s.Rdp.ClientSize.Height;
                 if (lw <= 0 || lh <= 0) return;
                 int scale = (int)Math.Round(s.Rdp.DeviceDpi * 100.0 / 96.0);
+
+                // Nothing to do when the session already has this size and scale.
+                if (scale == s.SessionScale && lw == s.SessionW && lh == s.SessionH) return;
+
                 int pw = lw * scale / 100, ph = lh * scale / 100;
                 ocx.UpdateSessionDisplaySettings(lw, lh, pw, ph, 0, scale, scale);
-                Log.W(string.Format("{0}: session resized to {1}x{2} (dpi scale {3}%)",
-                    s.Page.Tag, lw, lh, scale));
+                s.ResizeRetries = 0;
+                s.SessionW = lw;
+                s.SessionH = lh;
+                s.SessionScale = scale;
+                var scr = Screen.FromControl(s.Rdp);
+                Log.W(string.Format("{0}: session resized to {1}x{2} (dpi scale {3}%, control dpi {4}, monitor {5} {6}x{7})",
+                    s.Page.Tag, lw, lh, scale, s.Rdp.DeviceDpi, scr.DeviceName, scr.Bounds.Width, scr.Bounds.Height));
             }
             catch (Exception ex)
             {
+                int hr = ex.HResult;
+                for (var inner = ex.InnerException; inner != null; inner = inner.InnerException)
+                    hr = inner.HResult;
+
+                // 0x8000FFFF E_UNEXPECTED: the session is not ready for a resize yet.
+                if (hr == unchecked((int)0x8000FFFF) && s.ResizeRetries < 5)
+                {
+                    s.ResizeRetries++;
+                    ScheduleRemoteSizeUpdate(s, 1000);
+                    return;
+                }
+                s.ResizeRetries = 0;
                 Log.W(s.Page.Tag + ": UpdateSessionDisplaySettings failed: " + ex.Message);
             }
         }
@@ -504,11 +685,14 @@ namespace RdpTabs
 
             // Unhook before disposing, otherwise the control keeps a reference to
             // our sink and the session object can never be collected.
+            int unhookFailures = 0;
             foreach (KeyValuePair<int, Delegate> hook in s.Hooks)
             {
                 try { ComEventsHelper.Remove(s.Ocx, EventsIid, hook.Key, hook.Value); }
-                catch (Exception ex) { Log.W("unhook failed: " + ex.Message); }
+                catch (Exception ex) { unhookFailures++; Log.W("unhook failed: " + ex.Message); }
             }
+            Log.W(string.Format("{0}: session closed (unhooked {1}/{2}, failures {3})",
+                s.Page.Tag, s.Hooks.Count - unhookFailures, s.Hooks.Count, unhookFailures));
             s.Hooks.Clear();
             if (s.ResizeTimer != null)
             {
