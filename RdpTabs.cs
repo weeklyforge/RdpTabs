@@ -791,6 +791,10 @@ namespace RdpTabs
                     rdp.Size = page.ClientSize;
                     rdp.Visible = true;
                     rdp.CreateControl();
+                    // While fullscreen the tab strip is hidden and CreateControl()
+                    // no-ops for controls under an invisible parent — force the
+                    // handle directly so the OCX is instantiated anyway.
+                    var _rdpHandle = rdp.Handle;
                     Application.DoEvents();
 
                     Log.W(string.Format(
