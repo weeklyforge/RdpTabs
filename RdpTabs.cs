@@ -468,14 +468,15 @@ namespace RdpTabs
         public sealed class ChipInfo
         {
             public string Name;
+            public TabPage Page;   // object identity: duplicate server names are legal
             public int State;      // 0 disconnected, 1 connected, 2 connecting
             public int Quality;    // raw qualityLevel from OnNetworkStatusChanged, -1 = unknown
             public bool Active;
         }
 
-        public Action<string> SwitchRequested;
+        public Action<TabPage> SwitchRequested;
         public Action CloseActiveRequested;       // caption ✕: close the session on screen
-        public Action<string> ChipCloseRequested; // tab right-click: close that session
+        public Action<TabPage> ChipCloseRequested; // tab right-click: close that session
         public Action NewRequested;
         public Action MinimizeRequested;
         public Action RestoreRequested;
@@ -676,10 +677,10 @@ namespace RdpTabs
                 var dot = new Panel { Size = new Size(8, 8), Location = new Point(8, 10), BackColor = DotFor(c.State) };
                 chip.Controls.Add(dot);
 
-                string name = c.Name;
-                chip.Click += delegate { if (SwitchRequested != null) SwitchRequested(name); };
+                TabPage pg = c.Page;
+                chip.Click += delegate { if (SwitchRequested != null) SwitchRequested(pg); };
                 var menu = new ContextMenuStrip();
-                menu.Items.Add("Close", null, delegate { if (ChipCloseRequested != null) ChipCloseRequested(name); });
+                menu.Items.Add("Close", null, delegate { if (ChipCloseRequested != null) ChipCloseRequested(pg); });
                 chip.ContextMenuStrip = menu;
                 chip.Region = new Region(RoundedRegion(w, 28, 8));   // soften the tab, native-like
 
@@ -938,17 +939,9 @@ namespace RdpTabs
 
             _fsPanel = new Panel { Dock = DockStyle.Fill, Visible = false, BackColor = Color.Black };
             _bar = new ConnectionBar();
-            _bar.SwitchRequested = delegate(string name) { SwitchFullscreenTo(name); };
+            _bar.SwitchRequested = delegate(TabPage page) { SwitchFullscreenTo(page); };
             _bar.CloseActiveRequested = delegate { if (_fsSession != null) ConfirmCloseSession(_fsSession.Page); };
-            _bar.ChipCloseRequested = delegate(string name)
-            {
-                foreach (KeyValuePair<TabPage, Session> kv in _sessions)
-                {
-                    if (Convert.ToString(kv.Key.Tag) != name) continue;
-                    ConfirmCloseSession(kv.Key);
-                    return;
-                }
-            };
+            _bar.ChipCloseRequested = delegate(TabPage page) { ConfirmCloseSession(page); };
             _bar.NewRequested = delegate { OpenConnect(null, null, null); };
             _bar.MinimizeRequested = delegate { WindowState = FormWindowState.Minimized; };
             _bar.RestoreRequested = delegate { ExitFullscreen(); };   // un-maximize == leave fullscreen
@@ -1143,22 +1136,18 @@ namespace RdpTabs
             s.Rdp.Visible = true;
         }
 
-        private void SwitchFullscreenTo(string name)
+        private void SwitchFullscreenTo(TabPage page)
         {
-            foreach (KeyValuePair<TabPage, Session> kv in _sessions)
-            {
-                if (Convert.ToString(kv.Key.Tag) != name) continue;
-                Session s = kv.Value;
-                // Park the previous session INSIDE the fullscreen panel (hidden):
-                // its remote keeps the fullscreen resolution, so switching back
-                // needs no resize at all. Re-parenting to the tab page would ask
-                // the server to shrink and then re-grow on every switch.
-                if (_fsSession != null && _fsSession != s && _sessions.ContainsValue(_fsSession))
-                    _fsSession.Rdp.Visible = false;
-                _fsSession = s;
-                MoveToFullscreen(s);
-                return;
-            }
+            Session s;
+            if (!_sessions.TryGetValue(page, out s)) return;
+            // Park the previous session INSIDE the fullscreen panel (hidden):
+            // its remote keeps the fullscreen resolution, so switching back
+            // needs no resize at all. Re-parenting to the tab page would ask
+            // the server to shrink and then re-grow on every switch.
+            if (_fsSession != null && _fsSession != s && _sessions.ContainsValue(_fsSession))
+                _fsSession.Rdp.Visible = false;
+            _fsSession = s;
+            MoveToFullscreen(s);
         }
 
         private void CenterBar()
@@ -1179,6 +1168,7 @@ namespace RdpTabs
                 chips.Add(new ConnectionBar.ChipInfo
                 {
                     Name = Convert.ToString(kv.Key.Tag),
+                    Page = kv.Key,
                     State = state,
                     Quality = s.Quality,
                     Active = active
@@ -1216,6 +1206,8 @@ namespace RdpTabs
                     Log.W("connect dialog closed, result=" + r);
                     if (r != DialogResult.OK) return;
                     if (dlg.Server.Length == 0) return;
+                    Session open = FindOpenSessionByServer(dlg.Server);
+                    if (open != null) { FocusSession(open); return; }   // same server already open: switch to it
                     AddSession(dlg.Server, dlg.UserName, dlg.Password, dlg.Domain, dlg.SavePassword);
                 }
             }
@@ -1384,6 +1376,9 @@ namespace RdpTabs
             if (_historyList.SelectedItems.Count == 0) return;
             var e = _historyList.SelectedItems[0].Tag as HistoryStore.Entry;
             if (e == null) return;
+            // same server already open: just switch to it instead of duplicating
+            Session open = FindOpenSessionByServer(e.Server);
+            if (open != null) { FocusSession(open); return; }
             string pwd = HistoryStore.Decrypt(e.ProtectedPassword);
             if (pwd != null)
                 AddSession(e.Server, e.User, pwd, "", true);   // saved password: one-click connect
@@ -1700,6 +1695,23 @@ namespace RdpTabs
             }
             RefreshStartPage();
             LayoutTabOverlays();
+        }
+
+        private Session FindOpenSessionByServer(string server)
+        {
+            foreach (KeyValuePair<TabPage, Session> kv in _sessions)
+            {
+                if (string.Equals(Convert.ToString(kv.Key.Tag), server, StringComparison.OrdinalIgnoreCase))
+                    return kv.Value;
+            }
+            return null;
+        }
+
+        private void FocusSession(Session s)
+        {
+            if (s == null || !_sessions.ContainsValue(s)) return;
+            if (_fullscreen) SwitchFullscreenTo(s.Page);
+            else _tabs.SelectedTab = s.Page;
         }
 
         private void ConfirmCloseSession(TabPage page)
