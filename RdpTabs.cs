@@ -1123,11 +1123,11 @@ namespace RdpTabs
             _bar.RestoreRequested = delegate { ExitFullscreen(); };   // un-maximize == leave fullscreen
             Activated += delegate { if (_fullscreen) _bar.Show(); };
             FormClosed += delegate { _bar.Dispose(); _tray.Dispose(); };
-            // Tray icon: visible only while the window is hidden to the tray.
+            // Tray icon: resident (always visible) while the app runs.
             // Note: hiding via Hide() removes the taskbar button too; we never
             // toggle ShowInTaskbar at runtime because that recreates the form
             // handle (and every child, including the RDP ActiveX).
-            _tray = new NotifyIcon { Icon = Icon, Text = "RdpTabs", Visible = false };
+            _tray = new NotifyIcon { Icon = Icon, Text = "RdpTabs", Visible = true };
             _tray.MouseClick += delegate(object src, MouseEventArgs e)
             {
                 if (e.Button == MouseButtons.Left) RestoreFromTray();
@@ -1217,8 +1217,7 @@ namespace RdpTabs
 
         private void RestoreFromTray()
         {
-            _tray.Visible = false;
-            Show();
+            Show();   // icon stays: resident by design
             if (WindowState == FormWindowState.Minimized) WindowState = FormWindowState.Normal;
             Activate();
         }
