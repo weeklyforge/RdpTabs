@@ -545,6 +545,88 @@ namespace RdpTabs
 
         private readonly Timer _hoverTimer = new Timer { Interval = 250 };
 
+        [DllImport("user32.dll")]
+        private static extern bool SetWindowPos(IntPtr hWnd, IntPtr hWndInsertAfter, int x, int y, int cx, int cy, uint flags);
+        [DllImport("user32.dll")]
+        private static extern IntPtr GetForegroundWindow();
+        private static readonly IntPtr HwndTopmost = new IntPtr(-1);
+        private static readonly IntPtr HwndNotTopmost = new IntPtr(-2);
+        private const uint SwpNoSize = 0x1, SwpNomove = 0x2, SwpNoActivate = 0x10;
+        private bool _topmost = true;
+        public Form OwnerForm;          // the fullscreen main window, set at OnShown; Form reference (not a cached handle: FormBorderStyle changes recreate the handle)
+        private bool _hasSessions;
+
+        // Topmost only while our app owns the foreground: a maximized host app
+        // on the same screen must be able to cover the bar (native mstsc does),
+        // while the bar must still float above the fullscreen session window.
+        // SetWindowPos toggles WS_EX_TOPMOST without recreating the handle -
+        // Form.TopMost goes through UpdateStyles/RecreateHandle, which would
+        // wipe the layered window's ULW bitmap.
+        public void SetTopmost(bool on)
+        {
+            if (_topmost == on) return;
+            _topmost = on;
+            SetWindowPos(Handle, on ? HwndTopmost : HwndNotTopmost, 0, 0, 0, 0,
+                SwpNoSize | SwpNomove | SwpNoActivate);
+        }
+
+        // Single visibility / z-order / slide decision, refreshed by the 250ms
+        // hover timer. Behavior the user picked: focus anywhere outside the app
+        // hides the bar completely (regardless of pin state); hovering the top
+        // edge of the session screen pulls it back out; focus back on the
+        // session restores pin semantics. Ours -> topmost so the bar floats
+        // above the fullscreen window; foreign -> sunk below the foreground
+        // window (which may then cover it, e.g. a maximized app on that screen).
+        private void UpdateBarState()
+        {
+            // .Handle (not a cached IntPtr): entering fullscreen recreates the
+            // main form's handle (FormBorderStyle=None), which would make a
+            // cached one stale and permanently demote the bar.
+            IntPtr fg = GetForegroundWindow();
+            // fg == Handle as a safety net: if anything ever activates the bar
+            // anyway, do not loop hide/show over it.
+            bool ours = OwnerForm != null && (fg == OwnerForm.Handle || fg == Handle);
+            bool hotzone = false;
+            if (!ours)
+            {
+                // Anchor-based rect (resting position at the screen top), NOT
+                // the current Top: a hot zone that moves with the slide state
+                // feeds back on itself (show -> expand -> cursor outside ->
+                // hide -> collapse -> cursor inside -> ...) and flickers at
+                // the timer rate when the cursor sits near the boundary.
+                Rectangle r = RectangleToScreen(new Rectangle(0, _anchorTop - Top, Width, Height));
+                r.Inflate(2, 8);   // pull-down band, same idea as the slide hysteresis
+                hotzone = r.Contains(Cursor.Position);
+            }
+            bool want = _hasSessions && (ours || hotzone);
+            if (Visible != want)
+            {
+                if (want) Show(); else Hide();
+            }
+            if (!Visible) return;
+            if (ours) SetTopmost(true); else SinkBelow(GetForegroundWindow());
+            UpdateSlide();
+        }
+
+        public void SetHasSessions(bool v)
+        {
+            if (_hasSessions == v) return;
+            _hasSessions = v;
+            UpdateBarState();
+        }
+
+        // Drop out of the topmost band and land directly BELOW the foreground
+        // host window, so the host covers the bar while the bar still covers
+        // the fullscreen session. A plain HWND_NOTOPMOST demotion is not
+        // enough - it re-enters the top of the non-topmost band, i.e. right
+        // back above the host app the user activated earlier.
+        public void SinkBelow(IntPtr after)
+        {
+            if (after == IntPtr.Zero || after == Handle) return;
+            _topmost = false;
+            SetWindowPos(Handle, after, 0, 0, 0, 0, SwpNoSize | SwpNomove | SwpNoActivate);
+        }
+
         public ConnectionBarWindow()
         {
             FormBorderStyle = FormBorderStyle.None;
@@ -553,7 +635,7 @@ namespace RdpTabs
             StartPosition = FormStartPosition.Manual;
             TopMost = true;
             Size = new Size(600, 32);
-            _hoverTimer.Tick += delegate { UpdateSlide(); };
+            _hoverTimer.Tick += delegate { UpdateBarState(); };
             _hoverTimer.Start();
         }
 
@@ -567,6 +649,17 @@ namespace RdpTabs
                 cp.ExStyle |= 0x08000000;   // WS_EX_NOACTIVATE: clicks never steal the RDP keyboard focus
                 return cp;
             }
+        }
+
+        // WS_EX_NOACTIVATE only blocks mouse-click activation; WinForms'
+        // Show() path explicitly activates the form (programmatic activation
+        // overrides the style), so every Show() made the bar the foreground
+        // window -> the next tick saw fg != owner -> hide -> fg reverted ->
+        // show ... a 250ms show/hide loop that also stole focus. This hook
+        // makes WinForms use SW_SHOWNOACTIVATE.
+        protected override bool ShowWithoutActivation
+        {
+            get { return true; }
         }
 
         // a layered window's content only exists after the first Redraw —
@@ -1144,7 +1237,6 @@ namespace RdpTabs
             _bar.NewRequested = delegate { OpenConnect(null, null, null); };
             _bar.MinimizeRequested = delegate { WindowState = FormWindowState.Minimized; };
             _bar.RestoreRequested = delegate { ExitFullscreen(); Activate(); };   // un-maximize == leave fullscreen
-            Activated += delegate { if (_fullscreen) _bar.Show(); };
             FormClosed += delegate { _bar.Dispose(); _tray.Dispose(); };
             // Tray icon: resident (always visible) while the app runs.
             // Note: hiding via Hide() removes the taskbar button too; we never
@@ -1183,6 +1275,7 @@ namespace RdpTabs
             if (_autoServer != null)
                 AddSession(_autoServer, "", "", "", false);   // command-line auto-connect
             RefreshStartPage();
+            _bar.OwnerForm = this;   // the bar's 250ms state machine reads .Handle live (recreation-proof)
             // an update downloaded earlier but not applied still waits here
             BeginInvoke((MethodInvoker)delegate { OfferPendingUpdate(); });
             // silent update check once per start, after the UI has settled
@@ -1569,7 +1662,7 @@ namespace RdpTabs
                 _fsPanel.Visible = true;
                 _bar.MinWidth = Math.Min(Screen.FromControl(this).Bounds.Width * 42 / 100, 900);
                 MoveToFullscreen(s);
-                _bar.Show();
+                _bar.SetHasSessions(true);   // UpdateBarState shows + topmosts it
                 _bar.Redraw();
                 CenterBar();
                 LayoutTabOverlays();
@@ -1598,7 +1691,7 @@ namespace RdpTabs
                 }
                 _fsSession = null;
                 _fsPanel.Visible = false;
-                _bar.Hide();
+                _bar.SetHasSessions(false);   // UpdateBarState hides it
                 _tabs.Visible = true;
                 FormBorderStyle = FormBorderStyle.Sizable;
                 Bounds = _savedBounds;
@@ -2315,18 +2408,10 @@ namespace RdpTabs
             if (_fullscreen)
             {
                 RefreshBarChips(false);
-                // Visibility follows mstsc semantics: the bar lives while the
-                // fullscreen session lives, regardless of focus. Hiding is the
-                // bar's own pin/auto-hide slide job, never a focus job. (The
-                // earlier foreground check hid the bar as soon as the user
-                // clicked any host window — a 1s-tick disappearance.)
-                // Event-driven hide is also wrong: spurious Deactivates (IME
-                // popups, activation flicker) would flicker the bar.
-                bool barShow = _sessions.Count > 0;
-                if (_bar.Visible != barShow)
-                {
-                    if (barShow) _bar.Show(); else _bar.Hide();
-                }
+                // visibility / z-order is fully owned by the bar's 250ms state
+                // machine (UpdateBarState): focus outside the app hides it, a
+                // top-edge hover pulls it back out, focus restores pin semantics
+                _bar.SetHasSessions(_sessions.Count > 0);
                 _bar.Redraw();   // self-heal: recompose in case a ULW pass was lost
             }
         }
