@@ -533,8 +533,8 @@ namespace RdpTabs
             _pin = new Button
             {
                 FlatStyle = FlatStyle.Flat,
-                Size = new Size(26, 24),
-                Location = new Point(6, 4),
+                Size = new Size(24, 29),
+                Location = new Point(10, 1),
                 Font = GlyphFont,
                 Text = char.ConvertFromUtf32(0xE718),   // Pin
                 ForeColor = GlyphInk,
@@ -542,12 +542,12 @@ namespace RdpTabs
                 TabStop = false
             };
             _pin.FlatAppearance.BorderSize = 0;
-            _pin.FlatAppearance.MouseOverBackColor = ChipActive;
+            _pin.FlatAppearance.MouseOverBackColor = Color.FromArgb(50, 50, 50);
             _pin.Click += delegate { SetAutoHide(!_autoHide); };
             Controls.Add(_pin);
 
             _signal = new SignalMeter();
-            _signal.Location = new Point(36, 10);
+            _signal.Location = new Point(38, 10);
             Controls.Add(_signal);
 
             _title = new Label
@@ -682,7 +682,7 @@ namespace RdpTabs
             var b = new Button
             {
                 FlatStyle = FlatStyle.Flat,
-                Size = new Size(34, 24),
+                Size = new Size(34, 29),
                 Font = GlyphFont,
                 Text = char.ConvertFromUtf32(glyph),
                 ForeColor = GlyphInk,
@@ -690,7 +690,7 @@ namespace RdpTabs
                 TabStop = false
             };
             b.FlatAppearance.BorderSize = 0;
-            b.FlatAppearance.MouseOverBackColor = danger ? Color.FromArgb(196, 43, 28) : Color.FromArgb(62, 62, 62);
+            b.FlatAppearance.MouseOverBackColor = danger ? Color.FromArgb(196, 43, 28) : Color.FromArgb(50, 50, 50);
             b.Click += onClick;
             return b;
         }
@@ -722,15 +722,16 @@ namespace RdpTabs
             _plusRect = new Rectangle(x, 5, 24, 22);
             x += 24 + 6;
 
-            // caption buttons pinned to the right edge; never narrower than the
-            // native bar's proportion of the screen (42%), never wider than it
-            Width = Math.Max(x + 3 * 34 + 12,
+            // caption buttons pinned to the right edge, inset 1px vertically so
+            // the rim stroke stays continuous (no dashed border behind buttons);
+            // x also clears the corner arcs at both ends
+            Width = Math.Max(x + 3 * 34 + 20,
                 Parent == null ? 0 : Math.Min(Parent.ClientSize.Width * 42 / 100, 900));
             if (Parent != null && Width > Parent.ClientSize.Width - 20)
                 Width = Parent.ClientSize.Width - 20;
-            _btnMin.Location = new Point(Width - 110, 4);
-            _btnRestore.Location = new Point(Width - 74, 4);
-            _btnClose.Location = new Point(Width - 38, 4);
+            _btnMin.Location = new Point(Width - 118, 1);
+            _btnRestore.Location = new Point(Width - 82, 1);
+            _btnClose.Location = new Point(Width - 46, 1);
 
             // signal meter shows the ACTIVE session's quality
             _signal.Bars = activeQuality < 0 ? 4 : Math.Min(4, Math.Max(0, activeQuality));
