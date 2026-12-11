@@ -1513,7 +1513,7 @@ namespace RdpTabs
                     // The control only reports failures through events: hook them
                     // first, otherwise a failed Connect() is completely silent.
                     session.Ocx = ocx;
-                    HookEvents(session);
+                    HookEvents(session, this);
 
                     // Configure everything BEFORE Connect (mstsc's own order).
                     ocx.Server = server;
@@ -1704,7 +1704,7 @@ namespace RdpTabs
         private const int DispidOnAutoReconnected = 33;
         private const int DispidOnNetworkStatusChanged = 32;
 
-        private static void HookEvents(Session s)
+        private static void HookEvents(Session s, Form owner)
         {
             string name = Convert.ToString(s.Page.Tag);
             Action<string> log = delegate(string m) { Log.W(name + ": " + m); };
@@ -1723,6 +1723,16 @@ namespace RdpTabs
                 string desc = SafeGet(delegate { return (string)((dynamic)s.Ocx).GetErrorDescription(reason, ext); });
                 log("event OnDisconnected reason=" + reason + " extended=" + ext + " desc='" + desc + "'");
                 s.LastError = "error " + reason + ": " + desc;
+                // CloseSession unhooks before Disconnect, so an OnDisconnected
+                // that still fires means an unexpected drop of a live session
+                // (kicked by another connection, network failure, sign-out).
+                if (s.LoggedIn)
+                {
+                    MessageBox.Show(owner,
+                        "The session \"" + name + "\" was disconnected:\n\n" + desc
+                        + "\n\n(error " + reason + ", extended " + ext + ")",
+                        "Session disconnected", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                }
             };
 
             Hook(s, DispidOnConnecting, new Action(delegate { plain("OnConnecting"); }));
@@ -1979,7 +1989,7 @@ namespace RdpTabs
                              : "[init]";
 
                 string newText = baseName + "  " + state
-                               + (s.LastError == null ? "" : " - " + s.LastError) + "  ";
+                               + "  ";
                 if (s.Page.Text != newText) s.Page.Text = newText;
             }
 
