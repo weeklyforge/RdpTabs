@@ -244,12 +244,20 @@ namespace RdpTabs
     // live state dot) sit on the LEFT — several at once — and the caption
     // buttons (minimize / restore / close) sit on the right. Pure mouse UI:
     // it does not touch the keyboard or the control's input grab in any way.
+    // Fullscreen connection bar modeled 1:1 on the native mstsc bar: a dark
+    // rounded strip floating at the top with a pin (auto-hide toggle), a
+    // connection-quality signal meter fed by the control's
+    // OnNetworkStatusChanged event, the active session name centered, and the
+    // minimize / restore / close caption buttons on the right. Our addition:
+    // session tab chips on the LEFT so several sessions stay one click away.
+    // The bar can be dragged horizontally along the top edge.
     internal sealed class ConnectionBar : Panel
     {
         public sealed class ChipInfo
         {
             public string Name;
             public int State;      // 0 disconnected, 1 connected, 2 connecting
+            public int Quality;    // raw qualityLevel from OnNetworkStatusChanged, -1 = unknown
             public bool Active;
         }
 
@@ -260,11 +268,12 @@ namespace RdpTabs
         public Action MinimizeRequested;
         public Action RestoreRequested;
 
-        private static readonly Color BarBack = Color.FromArgb(32, 32, 32);
-        private static readonly Color ChipBack = Color.FromArgb(58, 58, 58);
-        private static readonly Color ChipActive = Color.FromArgb(86, 86, 86);
+        private static readonly Color BarBack = Color.FromArgb(24, 24, 24);
+        private static readonly Color ChipBack = Color.FromArgb(56, 56, 56);
+        private static readonly Color ChipActive = Color.FromArgb(84, 84, 84);
         private static readonly Color ChipInk = Color.FromArgb(235, 235, 235);
         private static readonly Color GlyphInk = Color.FromArgb(230, 230, 230);
+        private static readonly Color GlyphDim = Color.FromArgb(140, 140, 140);
         private static readonly Color DotOn = Color.FromArgb(122, 200, 90);
         private static readonly Color DotConnecting = Color.FromArgb(230, 190, 80);
         private static readonly Color DotOff = Color.FromArgb(150, 150, 150);
@@ -274,11 +283,53 @@ namespace RdpTabs
         private Button _btnMin;
         private Button _btnRestore;
         private Button _btnClose;
+        private Button _pin;
+        private readonly SignalMeter _signal;
+        private readonly Label _title;
+        private readonly Timer _hoverTimer;
+
+        private bool _autoHide;          // pin state: bar slides up, a sliver stays grabbable
+        private bool _dragging;
+        private int _dragStartCursorX;
+        private int _dragStartLeft;
 
         public ConnectionBar()
         {
             BackColor = BarBack;
-            Height = 40;
+            Height = 36;
+
+            _pin = new Button
+            {
+                FlatStyle = FlatStyle.Flat,
+                Size = new Size(30, 26),
+                Location = new Point(8, 5),
+                Font = GlyphFont,
+                Text = char.ConvertFromUtf32(0xE718),   // Pin
+                ForeColor = GlyphInk,
+                BackColor = BarBack,
+                TabStop = false
+            };
+            _pin.FlatAppearance.BorderSize = 0;
+            _pin.FlatAppearance.MouseOverBackColor = ChipActive;
+            _pin.Click += delegate { SetAutoHide(!_autoHide); };
+            Controls.Add(_pin);
+
+            _signal = new SignalMeter();
+            _signal.Location = new Point(42, 10);
+            Controls.Add(_signal);
+
+            _title = new Label
+            {
+                Text = "",
+                ForeColor = GlyphInk,
+                BackColor = Color.Transparent,
+                AutoSize = true,
+                Visible = false
+            };
+            _title.MouseDown += OnDragMouseDown;
+            _title.MouseMove += delegate { DragMove(); };
+            _title.MouseUp += delegate { _dragging = false; };
+            Controls.Add(_title);
 
             _btnMin = CaptionButton(0xE921, delegate { if (MinimizeRequested != null) MinimizeRequested(); }, false);
             _btnRestore = CaptionButton(0xE923, delegate { if (RestoreRequested != null) RestoreRequested(); }, false);
@@ -286,6 +337,61 @@ namespace RdpTabs
             Controls.Add(_btnMin);
             Controls.Add(_btnRestore);
             Controls.Add(_btnClose);
+
+            _hoverTimer = new Timer { Interval = 250 };
+            _hoverTimer.Tick += delegate { UpdateSlide(); };
+            _hoverTimer.Start();
+        }
+
+        private void SetAutoHide(bool on)
+        {
+            _autoHide = on;
+            _pin.ForeColor = on ? GlyphDim : GlyphInk;
+        }
+
+        // pin semantics: with auto-hide on, the bar slides up leaving a 12 px
+        // sliver; hovering that sliver pulls it back down. Timer-based so child
+        // controls and hidden states are handled uniformly.
+        private void UpdateSlide()
+        {
+            if (Parent == null || !Visible || _dragging) return;
+            bool over = RectangleToScreen(new Rectangle(0, 0, Width, Height)).Contains(Cursor.Position);
+            int target = !_autoHide ? 2 : (over ? 2 : -(Height - 12));
+            if (Top != target) Top = target;
+        }
+
+        private void OnDragMouseDown(object sender, MouseEventArgs e)
+        {
+            if (e.Button != MouseButtons.Left) return;
+            if (_autoHide && Top < 0) return;   // hidden: not draggable until revealed
+            _dragging = true;
+            _dragStartCursorX = Cursor.Position.X;
+            _dragStartLeft = Left;
+        }
+
+        private void DragMove()
+        {
+            if (!_dragging || Parent == null) return;
+            int newLeft = _dragStartLeft + (Cursor.Position.X - _dragStartCursorX);
+            Left = Math.Max(0, Math.Min(Parent.ClientSize.Width - Width, newLeft));
+        }
+
+        protected override void OnMouseDown(MouseEventArgs e)
+        {
+            OnDragMouseDown(this, e);
+            base.OnMouseDown(e);
+        }
+
+        protected override void OnMouseMove(MouseEventArgs e)
+        {
+            DragMove();
+            base.OnMouseMove(e);
+        }
+
+        protected override void OnMouseUp(MouseEventArgs e)
+        {
+            _dragging = false;
+            base.OnMouseUp(e);
         }
 
         private Button CaptionButton(int glyph, EventHandler onClick, bool danger)
@@ -293,7 +399,7 @@ namespace RdpTabs
             var b = new Button
             {
                 FlatStyle = FlatStyle.Flat,
-                Size = new Size(40, 28),
+                Size = new Size(36, 26),
                 Font = GlyphFont,
                 Text = char.ConvertFromUtf32(glyph),
                 ForeColor = GlyphInk,
@@ -317,7 +423,9 @@ namespace RdpTabs
             }
             _chips.Clear();
 
-            int x = 14;
+            int x = 74;   // pin + signal meter
+            string activeName = null;
+            int activeQuality = -1;
             foreach (ChipInfo c in chips)
             {
                 int w = 26 + TextRenderer.MeasureText(c.Name, Font).Width;
@@ -325,8 +433,8 @@ namespace RdpTabs
                 {
                     Text = c.Name,
                     FlatStyle = FlatStyle.Flat,
-                    Size = new Size(w, 26),
-                    Location = new Point(x, 7),
+                    Size = new Size(w, 24),
+                    Location = new Point(x, 6),
                     BackColor = c.Active ? ChipActive : ChipBack,
                     ForeColor = ChipInk,
                     TextAlign = ContentAlignment.MiddleLeft,
@@ -337,7 +445,7 @@ namespace RdpTabs
                 chip.FlatAppearance.BorderSize = 0;
                 chip.FlatAppearance.MouseOverBackColor = ChipActive;
 
-                var dot = new Panel { Size = new Size(8, 8), Location = new Point(8, 9), BackColor = DotFor(c.State) };
+                var dot = new Panel { Size = new Size(8, 8), Location = new Point(8, 8), BackColor = DotFor(c.State) };
                 chip.Controls.Add(dot);
 
                 string name = c.Name;
@@ -348,6 +456,7 @@ namespace RdpTabs
 
                 Controls.Add(chip);
                 _chips.Add(chip);
+                if (c.Active) { activeName = c.Name; activeQuality = c.Quality; }
                 x += w + 6;
             }
 
@@ -355,8 +464,8 @@ namespace RdpTabs
             {
                 Text = "+",
                 FlatStyle = FlatStyle.Flat,
-                Size = new Size(34, 26),
-                Location = new Point(x, 7),
+                Size = new Size(30, 24),
+                Location = new Point(x, 6),
                 BackColor = BarBack,
                 ForeColor = ChipInk,
                 TabStop = false,
@@ -367,12 +476,32 @@ namespace RdpTabs
             plus.Click += delegate { if (NewRequested != null) NewRequested(); };
             Controls.Add(plus);
             _chips.Add(plus);
-            x += 34 + 8;
+            x += 30 + 8;
 
-            Width = x + 118;   // room for the three caption buttons at the right edge
-            _btnMin.Location = new Point(Width - 126, 6);
-            _btnRestore.Location = new Point(Width - 86, 6);
-            _btnClose.Location = new Point(Width - 46, 6);
+            // caption buttons pinned to the right edge
+            Width = x + 3 * 36 + 14;
+            _btnMin.Location = new Point(Width - 112, 5);
+            _btnRestore.Location = new Point(Width - 76, 5);
+            _btnClose.Location = new Point(Width - 40, 5);
+
+            // signal meter shows the ACTIVE session's quality
+            _signal.Bars = activeQuality < 0 ? 4 : Math.Min(4, Math.Max(0, activeQuality));
+            _signal.Invalidate();
+
+            // active session name centered in the leftover space (hidden when crowded)
+            _title.Text = activeName ?? "";
+            if (_title.Text.Length > 0)
+            {
+                int titleW = TextRenderer.MeasureText(_title.Text, _title.Font).Width;
+                int space = (Width - 114) - x;
+                if (space > titleW + 12)
+                {
+                    _title.Visible = true;
+                    _title.Location = new Point(x + (space - titleW) / 2, 8);
+                }
+                else _title.Visible = false;
+            }
+            else _title.Visible = false;
         }
 
         private static Color DotFor(int state)
@@ -395,6 +524,26 @@ namespace RdpTabs
             p.AddArc(0, h - 2 * r - 1, 2 * r, 2 * r, 90, 90);
             p.CloseFigure();
             return p;
+        }
+
+        // 4-segment ascending meter; Bars = segments lit (0..4, saturating).
+        // qualityLevel semantics are NOT verified (range unknown) — the raw value
+        // is clamped into 0..4 by the owner and unknown state shows a full meter.
+        private sealed class SignalMeter : Panel
+        {
+            public int Bars = 4;
+            public SignalMeter() { Size = new Size(26, 16); BackColor = BarBack; }
+            protected override void OnPaint(PaintEventArgs e)
+            {
+                base.OnPaint(e);
+                int[] heights = { 5, 8, 11, 14 };
+                for (int i = 0; i < 4; i++)
+                {
+                    bool lit = i < Bars;
+                    using (var b = new SolidBrush(lit ? Color.FromArgb(225, 225, 225) : Color.FromArgb(88, 88, 88)))
+                        e.Graphics.FillRectangle(b, 2 + i * 6, 16 - heights[i], 4, heights[i]);
+                }
+            }
         }
     }
 
@@ -425,6 +574,7 @@ namespace RdpTabs
             public bool LoggedIn;
             public int ResizeRetries;
             public int SessionW, SessionH, SessionScale = 100;
+            public int Quality = -1;   // last OnNetworkStatusChanged qualityLevel, -1 = unknown
         }
 
         private readonly Dictionary<TabPage, Session> _sessions = new Dictionary<TabPage, Session>();
@@ -693,8 +843,8 @@ namespace RdpTabs
 
         private void CenterBar()
         {
+            // horizontal only: the bar owns its vertical position (auto-hide slide)
             _bar.Left = Math.Max(0, (ClientSize.Width - _bar.Width) / 2);
-            _bar.Top = 2;
         }
 
         private void RefreshBarChips(bool force)
@@ -710,6 +860,7 @@ namespace RdpTabs
                 {
                     Name = Convert.ToString(kv.Key.Tag),
                     State = state,
+                    Quality = s.Quality,
                     Active = active
                 });
                 sig.Append(kv.Key.Tag).Append(':').Append(state).Append(active ? '*' : ' ').Append('|');
@@ -908,6 +1059,7 @@ namespace RdpTabs
         private const int DispidOnAuthWarningDismissed = 19;
         private const int DispidOnLogonError = 22;
         private const int DispidOnAutoReconnected = 33;
+        private const int DispidOnNetworkStatusChanged = 32;
 
         private static void HookEvents(Session s)
         {
@@ -953,6 +1105,10 @@ namespace RdpTabs
             Hook(s, DispidOnAuthWarningDisplayed, new Action(delegate { plain("OnAuthenticationWarningDisplayed"); }));
             Hook(s, DispidOnAuthWarningDismissed, new Action(delegate { plain("OnAuthenticationWarningDismissed"); }));
             Hook(s, DispidOnAutoReconnected, new Action(delegate { plain("OnAutoReconnected"); }));
+            Hook(s, DispidOnNetworkStatusChanged, new Action<int, int, int>(delegate(int q, int bandwidth, int rtt)
+            {
+                s.Quality = q;   // connection bar's signal meter reads it on the next refresh
+            }));
             log("events hooked: " + s.Hooks.Count);
         }
 
