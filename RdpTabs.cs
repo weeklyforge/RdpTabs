@@ -1445,14 +1445,31 @@ namespace RdpTabs
             if (r == DialogResult.Yes) ApplyUpdate();
         }
 
-        // rename dance: the running exe cannot be overwritten but can be renamed
+        // rename dance: the running exe cannot be overwritten but can be
+        // renamed. Both moves retry briefly (antivirus scanners hold a lock on
+        // a freshly written exe) and roll back if the second move fails -
+        // otherwise the exe disappears from disk entirely (seen once: move1
+        // ok, move2 threw on an AV lock, the app survived only via the
+        // renamed file and nothing could start it again).
         private void ApplyUpdate()
         {
+            string exe = Application.ExecutablePath;
+            string bak = exe + ".old";
+            string tmp = exe + ".new";
             try
             {
-                string exe = Application.ExecutablePath;
-                File.Move(exe, exe + ".old");
-                File.Move(exe + ".new", exe);
+                if (!File.Exists(tmp)) throw new Exception("downloaded file " + tmp + " is gone");
+                if (File.Exists(bak)) File.Delete(bak);
+                MoveWithRetry(exe, bak);
+                try
+                {
+                    MoveWithRetry(tmp, exe);
+                }
+                catch
+                {
+                    MoveWithRetry(bak, exe);   // roll back: the exe must not vanish
+                    throw;
+                }
                 Log.W("update applied, restarting");
                 Process.Start(exe);
                 _forceExit = true;
@@ -1460,8 +1477,23 @@ namespace RdpTabs
             }
             catch (Exception ex)
             {
+                Log.W("update apply failed: " + ex.Message);
                 MessageBox.Show(this, "Update failed:\n\n" + ex.Message,
                     "Update failed", MessageBoxButtons.OK, MessageBoxIcon.Error);
+            }
+        }
+
+        private static void MoveWithRetry(string from, string to)
+        {
+            for (int i = 0; ; i++)
+            {
+                try { File.Move(from, to); return; }
+                catch (IOException ex)
+                {
+                    if (i >= 5) throw;
+                    Log.W("move retry " + (i + 1) + ": " + ex.Message);
+                    System.Threading.Thread.Sleep(200);
+                }
             }
         }
 
