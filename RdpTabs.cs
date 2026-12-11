@@ -1121,6 +1121,17 @@ namespace RdpTabs
             _bar.RestoreRequested = delegate { ExitFullscreen(); };   // un-maximize == leave fullscreen
             Activated += delegate { if (_fullscreen) _bar.Show(); };
             FormClosed += delegate { _bar.Dispose(); };
+            FormClosing += delegate(object sender, FormClosingEventArgs e)
+            {
+                if (e.CloseReason != CloseReason.UserClosing) return;   // never block shutdown / logoff
+                int live = 0;
+                foreach (Session s in _sessions.Values) { if (SafeConnected(s.Ocx) != 0) live++; }
+                if (live == 0) return;
+                DialogResult r = MessageBox.Show(this,
+                    live + " remote session(s) still active. Disconnect all and exit?",
+                    "Confirm exit", MessageBoxButtons.YesNo, MessageBoxIcon.Question);
+                if (r != DialogResult.Yes) e.Cancel = true;
+            };
 
             Controls.Add(_startPanel);
             Controls.Add(_fsPanel);
