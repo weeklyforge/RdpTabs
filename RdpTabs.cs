@@ -973,6 +973,7 @@ namespace RdpTabs
         private readonly ConnectionBarWindow _bar = new ConnectionBarWindow();
         private NotifyIcon _tray;
         private bool _forceExit;
+        private bool _downloading;
         private readonly Panel _startPanel;
         private readonly ListView _historyList;
         private readonly Label _noHistory;
@@ -1166,6 +1167,8 @@ namespace RdpTabs
             if (_autoServer != null)
                 AddSession(_autoServer, "", "", "", false);   // command-line auto-connect
             RefreshStartPage();
+            // an update downloaded earlier but not applied still waits here
+            BeginInvoke((MethodInvoker)delegate { OfferPendingUpdate(); });
             // silent update check once per start, after the UI has settled
             Timer updateTimer = new Timer { Interval = 3000 };
             updateTimer.Tick += delegate
@@ -1239,7 +1242,7 @@ namespace RdpTabs
                 }
                 if (CompareVersions(latest, AppVersion()) > 0)
                 {
-                    BeginInvoke((MethodInvoker)delegate { OfferUpdate(latest); });
+                    BeginInvoke((MethodInvoker)delegate { DownloadUpdate(latest); });
                 }
                 else if (!silent)
                 {
@@ -1275,43 +1278,72 @@ namespace RdpTabs
             return 0;
         }
 
-        private void OfferUpdate(string latest)
+        // Runs on the UI thread but moves the work to the pool. Both the silent
+        // startup check and the tray entry funnel here: download first, ask
+        // only when the file is ready.
+        private void DownloadUpdate(string latest)
         {
-            DialogResult r = MessageBox.Show(this,
-                "RdpTabs " + latest + " is available (installed: " + AppVersion() + ").\n\n"
-                + "Download and install now? The app will restart.",
-                "Update available", MessageBoxButtons.YesNo, MessageBoxIcon.Question);
-            if (r == DialogResult.Yes) InstallUpdate(latest);
+            if (_downloading) return;
+            _downloading = true;
+            string tmp = Application.ExecutablePath + ".new";
+            System.Threading.ThreadPool.QueueUserWorkItem(delegate
+            {
+                try
+                {
+                    string url = FetchAssetUrl();
+                    Log.W("downloading update " + latest + " from " + url);
+                    using (WebClient wc = new WebClient())
+                    {
+                        wc.Headers.Add("User-Agent", "RdpTabs-Updater");
+                        wc.DownloadFile(url, tmp);
+                    }
+                    AssemblyName.GetAssemblyName(tmp);   // throws on a partial/corrupt file
+                    Log.W("update " + latest + " downloaded, offering restart");
+                    BeginInvoke((MethodInvoker)delegate { OfferRestart(latest); });
+                }
+                catch (Exception ex)
+                {
+                    Log.W("update download failed: " + ex.Message);
+                    BeginInvoke((MethodInvoker)delegate
+                    {
+                        MessageBox.Show(this, "Update download failed:\n\n" + ex.Message,
+                            "Update failed", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                    });
+                    try { File.Delete(tmp); } catch { }
+                }
+                finally { _downloading = false; }
+            });
         }
 
-        private void InstallUpdate(string latest)
+        private static string FetchAssetUrl()
         {
-            Cursor = Cursors.WaitCursor;
+            using (WebClient wc = new WebClient())
+            {
+                wc.Headers.Add("User-Agent", "RdpTabs-Updater");
+                string json = wc.DownloadString("https://api.github.com/repos/" + RepoSlug + "/releases/latest");
+                Match m = Regex.Match(json, "\"browser_download_url\"\\s*:\\s*\"([^\"]+?/RdpTabs\\.exe)\"");
+                if (!m.Success) throw new Exception("RdpTabs.exe asset not found in the latest release");
+                return m.Groups[1].Value;
+            }
+        }
+
+        private void OfferRestart(string latest)
+        {
+            DialogResult r = MessageBox.Show(this,
+                "RdpTabs " + latest + " has been downloaded.\n\nRestart now to apply the update?",
+                "Update ready", MessageBoxButtons.YesNo, MessageBoxIcon.Question);
+            if (r == DialogResult.Yes) ApplyUpdate();
+        }
+
+        // rename dance: the running exe cannot be overwritten but can be renamed
+        private void ApplyUpdate()
+        {
             try
             {
                 string exe = Application.ExecutablePath;
-                string tmp = exe + ".new";
-                string url;
-                using (WebClient wc = new WebClient())
-                {
-                    wc.Headers.Add("User-Agent", "RdpTabs-Updater");
-                    string json = wc.DownloadString("https://api.github.com/repos/" + RepoSlug + "/releases/latest");
-                    Match m = Regex.Match(json, "\"browser_download_url\"\\s*:\\s*\"([^\"]+?/RdpTabs\\.exe)\"");
-                    if (!m.Success) throw new Exception("RdpTabs.exe asset not found in the latest release");
-                    url = m.Groups[1].Value;
-                }
-                Log.W("downloading update " + latest + " from " + url);
-                using (WebClient wc = new WebClient())
-                {
-                    wc.Headers.Add("User-Agent", "RdpTabs-Updater");
-                    wc.DownloadFile(url, tmp);
-                }
-
-                // rename dance: the running exe cannot be overwritten but can be renamed
-                string bak = exe + ".old";
-                File.Move(exe, bak);
-                File.Move(tmp, exe);
-                Log.W("update installed, restarting as " + latest);
+                File.Move(exe, exe + ".old");
+                File.Move(exe + ".new", exe);
+                Log.W("update applied, restarting");
                 Process.Start(exe);
                 _forceExit = true;
                 Close();
@@ -1320,9 +1352,29 @@ namespace RdpTabs
             {
                 MessageBox.Show(this, "Update failed:\n\n" + ex.Message,
                     "Update failed", MessageBoxButtons.OK, MessageBoxIcon.Error);
-                try { File.Delete(Application.ExecutablePath + ".new"); } catch { }
             }
-            finally { Cursor = Cursors.Default; }
+        }
+
+        // At startup: an update downloaded earlier but not applied (the user
+        // chose "not now"). A corrupt leftover fails the assembly read and is
+        // deleted instead of being offered.
+        private void OfferPendingUpdate()
+        {
+            string tmp = Application.ExecutablePath + ".new";
+            try
+            {
+                if (!File.Exists(tmp)) return;
+                AssemblyName.GetAssemblyName(tmp);
+            }
+            catch
+            {
+                try { File.Delete(tmp); } catch { }
+                return;
+            }
+            DialogResult r = MessageBox.Show(this,
+                "A downloaded update is waiting to be applied.\n\nRestart now to apply it?",
+                "Update ready", MessageBoxButtons.YesNo, MessageBoxIcon.Question);
+            if (r == DialogResult.Yes) ApplyUpdate();
         }
 
         // ---- close flow: exit (disconnect all) vs minimize-to-tray ----

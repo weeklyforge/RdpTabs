@@ -43,9 +43,10 @@ which builds on `windows-latest`, verifies the assembly version matches the
 tag, and attaches `RdpTabs.exe` to a GitHub Release.
 
 The app checks `api.github.com/repos/weeklyforge/RdpTabs/releases/latest`
-(silent on startup, manual via the tray menu). When a newer version is
-found it downloads the asset and self-replaces using the rename trick —
-a running exe cannot be overwritten, but it can be renamed:
+(silent on startup, manual via the tray menu). When a newer version is found
+it downloads the asset in the background and prompts for a restart only when
+the file is ready (validated as a complete assembly). The self-replace uses
+the rename trick — a running exe cannot be overwritten, but it can be renamed:
 
 ```
 RdpTabs.exe  -> RdpTabs.exe.old   (still running from here)
