@@ -1007,6 +1007,7 @@ namespace RdpTabs
             _autoServer = (args != null && args.Length > 0) ? args[0] : null;
 
             Text = "RdpTabs prototype (WinForms + TabControl + RDP ActiveX)";
+            Icon = LoadAppIcon();   // explicit: Form.Icon's implicit default kept the old icon
             ClientSize = new Size(1100, 700);
             StartPosition = FormStartPosition.CenterScreen;
             Font = new Font("Segoe UI", 9F);
@@ -1159,6 +1160,15 @@ namespace RdpTabs
             if (_autoServer != null)
                 AddSession(_autoServer, "", "", "", false);   // command-line auto-connect
             RefreshStartPage();
+        }
+
+        // Form.Icon's implicit default does not reliably follow the /win32icon
+        // resource (measured: tray + taskbar kept the old icon after the exe
+        // resource changed), so extract the exe icon explicitly.
+        private static Icon LoadAppIcon()
+        {
+            try { return Icon.ExtractAssociatedIcon(Application.ExecutablePath); }
+            catch { return SystemIcons.Application; }
         }
 
         // ---- close flow: exit (disconnect all) vs minimize-to-tray ----
