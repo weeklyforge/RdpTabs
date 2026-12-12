@@ -1645,7 +1645,11 @@ namespace RdpTabs
                     Log.W("update download failed: " + ex);   // full text: WebClientException.Message is generic, the inner one is not
                     BeginInvoke((MethodInvoker)delegate
                     {
-                        MessageBox.Show(this, "Update download failed:\n\n" + ex.Message,
+                        // WebClient wraps non-network failures (e.g. the local
+                        // .new file write being denied) into a generic
+                        // WebException — surface the inner message instead
+                        Exception inner = ex.InnerException ?? ex;
+                        MessageBox.Show(this, "Update download failed:\n\n" + inner.Message,
                             "Update failed", MessageBoxButtons.OK, MessageBoxIcon.Error);
                     });
                     try { File.Delete(tmp); } catch { }
