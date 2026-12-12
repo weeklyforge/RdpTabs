@@ -231,8 +231,10 @@ namespace RdpTabs
             {
                 Controls.Add(recentLabel);
                 Controls.Add(_recent);
-                _recent.SelectedIndexChanged += delegate { FillFromRecent(); };
-                if (preselect >= 0) _recent.SelectedIndex = preselect;   // fills the fields from history
+                // preselect before wiring the handler: setting SelectedIndex
+                // fires it synchronously and the fields do not exist yet
+                // (preset values below already fill them)
+                if (preselect >= 0) _recent.SelectedIndex = preselect;
             }
 
             _server = MakeField("Server", 102, presetServer ?? "", 1);
@@ -252,6 +254,11 @@ namespace RdpTabs
                 Checked = !string.IsNullOrEmpty(presetPassword)
             };
             Controls.Add(_savePwd);
+
+            // wire only after every field FillFromRecent touches exists;
+            // wiring it earlier crashes on the ctor-time preselect (NRE)
+            if (recentEntries.Count > 0)
+                _recent.SelectedIndexChanged += delegate { FillFromRecent(); };
 
             Controls.Add(new Label
             {
