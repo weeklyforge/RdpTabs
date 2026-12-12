@@ -31,8 +31,25 @@ namespace RdpTabs
 {
     internal static class Log
     {
-        private static readonly string Path =
-            System.IO.Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "rdptabs.log");
+        private static readonly string Path = BuildPath();
+
+        private static string BuildPath()
+        {
+            // Prefer the exe directory (portable, travels with the install).
+            // Elevated installs often leave it writable only for existing files,
+            // so probe a real create first and fall back to per-user app data —
+            // without the fallback the installed copy logs nowhere at all.
+            try
+            {
+                string p = System.IO.Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "rdptabs.log");
+                using (File.Open(p, FileMode.OpenOrCreate, FileAccess.Write, FileShare.ReadWrite)) return p;
+            }
+            catch { }
+            string dir = System.IO.Path.Combine(
+                Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "RdpTabs");
+            try { Directory.CreateDirectory(dir); } catch { }
+            return System.IO.Path.Combine(dir, "rdptabs.log");
+        }
 
         public static void W(string s)
         {
@@ -1296,16 +1313,8 @@ namespace RdpTabs
                 AutoSize = true
             };
             var newConnBtn = MakeAccentButton("+  New connection", new Size(148, 32));
-            newConnBtn.Location = new Point(ClientSize.Width - 24 - 148, 18);
-            newConnBtn.Anchor = AnchorStyles.Top | AnchorStyles.Right;
             newConnBtn.Click += delegate { OpenConnect(null, null, null); };
-            var headerDivider = new Label
-            {
-                BackColor = Color.FromArgb(232, 232, 232),
-                Location = new Point(24, 78),
-                Size = new Size(ClientSize.Width - 48, 1),
-                Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right
-            };
+            var headerDivider = new Label { BackColor = Color.FromArgb(232, 232, 232) };
             _historyList = new RecentList { Dock = DockStyle.Fill };
             _historyList.DoubleClick += delegate { OpenSelectedHistory(); };
             _historyList.KeyDown += delegate(object s, KeyEventArgs e)
@@ -1388,6 +1397,17 @@ namespace RdpTabs
             header.Controls.Add(_startCount);
             header.Controls.Add(newConnBtn);
             header.Controls.Add(headerDivider);
+            // anchor deltas are captured against the panel's default 200px width
+            // at add time and push the button off-screen once docked; position
+            // explicitly on resize instead
+            EventHandler layoutHeader = delegate
+            {
+                newConnBtn.Location = new Point(header.Width - 24 - newConnBtn.Width, 18);
+                headerDivider.Location = new Point(24, 78);
+                headerDivider.Size = new Size(header.Width - 48, 1);
+            };
+            header.Resize += layoutHeader;
+            layoutHeader(null, null);
             startInner.Controls.Add(listHost);       // Dock=Fill first: docks yield to the Top band
             startInner.Controls.Add(_emptyPanel);
             startInner.Controls.Add(header);
@@ -1622,7 +1642,7 @@ namespace RdpTabs
                 }
                 catch (Exception ex)
                 {
-                    Log.W("update download failed: " + ex.Message);
+                    Log.W("update download failed: " + ex);   // full text: WebClientException.Message is generic, the inner one is not
                     BeginInvoke((MethodInvoker)delegate
                     {
                         MessageBox.Show(this, "Update download failed:\n\n" + ex.Message,
