@@ -1289,6 +1289,7 @@ namespace RdpTabs
             Text = "RdpTabs v" + AppVersion();
             Icon = LoadAppIcon();   // explicit: Form.Icon's implicit default kept the old icon
             CleanupOldBinary();     // leftover from a previous self-update
+            Log.W("exe dir writable: " + ExeDirWritable());   // false = self-update cannot install (handled on update failure)
             ClientSize = new Size(1100, 700);
             StartPosition = FormStartPosition.CenterScreen;
             Font = new Font("Segoe UI", 9F);
@@ -1643,15 +1644,7 @@ namespace RdpTabs
                 catch (Exception ex)
                 {
                     Log.W("update download failed: " + ex);   // full text: WebClientException.Message is generic, the inner one is not
-                    BeginInvoke((MethodInvoker)delegate
-                    {
-                        // WebClient wraps non-network failures (e.g. the local
-                        // .new file write being denied) into a generic
-                        // WebException — surface the inner message instead
-                        Exception inner = ex.InnerException ?? ex;
-                        MessageBox.Show(this, "Update download failed:\n\n" + inner.Message,
-                            "Update failed", MessageBoxButtons.OK, MessageBoxIcon.Error);
-                    });
+                    BeginInvoke((MethodInvoker)delegate { HandleUpdateFailure(latest, ex); });
                     try { File.Delete(tmp); } catch { }
                 }
                 finally { _downloading = false; }
@@ -1662,6 +1655,76 @@ namespace RdpTabs
         {
             return "https://github.com/" + RepoSlug + "/releases/download/v"
                  + latest + "/RdpTabs.exe";
+        }
+
+        // Runs on the UI thread after a failed download. When the real cause is
+        // a non-writable install directory (elevated-created dirs are often
+        // "modify existing only", which blocks both the .new download file and
+        // the log), offer a one-click elevated repair and retry instead of a
+        // dead-end error; otherwise show the inner message.
+        private void HandleUpdateFailure(string latest, Exception ex)
+        {
+            Exception inner = ex.InnerException ?? ex;
+            if (ExeDirWritable())
+            {
+                MessageBox.Show(this, "Update download failed:\n\n" + inner.Message,
+                    "Update failed", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                return;
+            }
+            DialogResult r = MessageBox.Show(this,
+                "The install directory is not writable, so the update cannot be saved:\n" +
+                AppDomain.CurrentDomain.BaseDirectory + "\n\n" +
+                "Grant write access now? Windows will ask for admin approval once.",
+                "Update failed", MessageBoxButtons.YesNo, MessageBoxIcon.Question);
+            if (r != DialogResult.Yes) return;
+            if (!RepairExeDirAcl() || !ExeDirWritable())
+            {
+                MessageBox.Show(this,
+                    "Still not writable — fix the folder permissions manually:\n" +
+                    AppDomain.CurrentDomain.BaseDirectory,
+                    "Update failed", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                return;
+            }
+            Log.W("exe dir writable after ACL repair, retrying update " + latest);
+            DownloadUpdate(latest);   // _downloading was already reset by the pool thread's finally
+        }
+
+        private static bool ExeDirWritable()
+        {
+            try
+            {
+                string probe = System.IO.Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "write-probe.tmp");
+                using (File.Open(probe, FileMode.OpenOrCreate, FileAccess.Write, FileShare.None)) { }
+                try { File.Delete(probe); } catch { }
+                return true;
+            }
+            catch { return false; }
+        }
+
+        // Same grant as the manual fix: Users (well-known SID) modify,
+        // inheritable. Requires the user to approve the UAC prompt.
+        private static bool RepairExeDirAcl()
+        {
+            try
+            {
+                string dir = AppDomain.CurrentDomain.BaseDirectory.TrimEnd('\\');
+                string args = "\"" + dir + "\" /grant \"*S-1-5-32-545:(OI)(CI)M\" /T";
+                using (Process p = Process.Start(new ProcessStartInfo("icacls.exe", args)
+                {
+                    Verb = "runas",
+                    UseShellExecute = true
+                }))
+                {
+                    if (p == null) return false;
+                    p.WaitForExit();
+                    return p.ExitCode == 0;
+                }
+            }
+            catch (Exception ex)
+            {
+                Log.W("ACL repair failed: " + ex.Message);   // a declined UAC prompt lands here
+                return false;
+            }
         }
 
         private void OfferRestart(string latest)

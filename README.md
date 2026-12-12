@@ -36,6 +36,19 @@ No SDK needed — the script uses the compiler that ships with Windows:
 
 Requires 64-bit .NET Framework 4.x (any modern Windows 10/11 has it).
 
+## Install
+
+From an elevated PowerShell:
+
+```powershell
+./install.ps1                             # -> D:\Program Files\RdpTabs
+./install.ps1 -InstallDir <dir> -AddPath  # custom dir + user PATH entry
+```
+
+The script grants the Users group modify rights on the install directory
+(`icacls`) — the self-update and logging create files next to the exe, and a
+directory created by an elevated shell defaults to admin-only creation.
+
 ## Releases and auto-update
 
 Pushing a tag triggers GitHub Actions (`.github/workflows/release.yml`),
@@ -53,6 +66,10 @@ RdpTabs.exe  -> RdpTabs.exe.old   (still running from here)
 RdpTabs.exe.new -> RdpTabs.exe
 restart; the next start deletes RdpTabs.exe.old
 ```
+
+If the install directory is not writable, the failed download offers a
+one-click repair (an elevated `icacls` grant) and retries automatically
+instead of failing with a generic error.
 
 ## Source layout
 
