@@ -1086,8 +1086,9 @@ namespace RdpTabs
         private bool _forceExit;
         private bool _downloading;
         private readonly Panel _startPanel;
-        private readonly ListView _historyList;
-        private readonly Label _noHistory;
+        private readonly RecentList _historyList;
+        private readonly Panel _emptyPanel;
+        private Label _startCount;
         private readonly Dictionary<TabPage, Label> _closeMarks = new Dictionary<TabPage, Label>();
         private Label _addTabMark;
         private bool _fullscreen;
@@ -1116,6 +1117,152 @@ namespace RdpTabs
             public int Quality = -1;   // last OnNetworkStatusChanged qualityLevel, -1 = unknown
         }
 
+        // Owner-drawn start-page list: one row per machine — avatar chip with a
+        // hue derived from the server name, name + user, and a timestamp that
+        // swaps for edit/delete actions while the row is hovered.
+        private sealed class RecentList : ListBox
+        {
+            public enum RowHit { None, Row, Edit, Delete }
+
+            private const int RowH = 56;
+            private static readonly Color Accent = Color.FromArgb(15, 108, 189);
+            private static readonly Color Ink = Color.FromArgb(27, 27, 27);
+            private static readonly Color Sub = Color.FromArgb(110, 110, 110);
+            private static readonly Color HoverBack = Color.FromArgb(243, 247, 251);
+            private static readonly Color SelBack = Color.FromArgb(233, 241, 250);
+            private static readonly Color[] AvatarHues =
+            {
+                Color.FromArgb(62, 124, 168),    // blue
+                Color.FromArgb(59, 138, 110),    // green
+                Color.FromArgb(124, 107, 174),   // violet
+                Color.FromArgb(178, 110, 75),    // sienna
+                Color.FromArgb(168, 92, 124)     // rose
+            };
+            private static readonly Font NameFont = new Font("Segoe UI Semibold", 11.25F);
+            private static readonly Font MetaFont = new Font("Segoe UI", 9F);
+            private static readonly Font AvatarFont = new Font("Segoe UI Semibold", 10.5F);
+            private static readonly Font GlyphFont = new Font("Segoe MDL2 Assets", 10F);
+
+            private int _hover = -1;
+
+            public RecentList()
+            {
+                DoubleBuffered = true;
+                BorderStyle = System.Windows.Forms.BorderStyle.None;
+                DrawMode = DrawMode.OwnerDrawFixed;
+                ItemHeight = RowH;
+                IntegralHeight = false;
+                BackColor = Color.White;
+            }
+
+            public int HoverIndex { get { return _hover; } }
+
+            public bool UpdateHover(Point p)
+            {
+                int idx = IndexFromPoint(p);
+                if (idx == _hover) return false;
+                InvalidateItem(_hover);
+                InvalidateItem(idx);
+                _hover = idx;
+                return true;
+            }
+
+            public void ClearHover()
+            {
+                if (_hover < 0) return;
+                InvalidateItem(_hover);
+                _hover = -1;
+            }
+
+            private void InvalidateItem(int index)
+            {
+                if (index >= 0 && index < Items.Count) Invalidate(GetItemRectangle(index));
+            }
+
+            public RowHit HitRow(int index, Point p)
+            {
+                Rectangle r = GetItemRectangle(index);
+                Rectangle edit = new Rectangle(r.Right - 72, r.Top + 14, 28, 28);
+                Rectangle del = new Rectangle(r.Right - 38, r.Top + 14, 28, 28);
+                if (del.Contains(p)) return RowHit.Delete;
+                if (edit.Contains(p)) return RowHit.Edit;
+                if (r.Contains(p)) return RowHit.Row;
+                return RowHit.None;
+            }
+
+            protected override void OnDrawItem(DrawItemEventArgs e)
+            {
+                if (e.Index < 0 || e.Index >= Items.Count) { e.DrawBackground(); return; }
+                HistoryStore.Entry en = Items[e.Index] as HistoryStore.Entry;
+                // paint the full item bounds ourselves: e.DrawBackground() uses
+                // SystemColors.Highlight for selected items, which would leak
+                // around the inset card as a blue outline
+                using (SolidBrush b = new SolidBrush(Color.White))
+                    e.Graphics.FillRectangle(b, e.Bounds);
+                if (en == null) return;
+
+                bool sel = (e.State & DrawItemState.Selected) != 0;
+                bool hov = e.Index == _hover;
+                Rectangle card = new Rectangle(e.Bounds.X + 4, e.Bounds.Y + 1, e.Bounds.Width - 8, e.Bounds.Height - 2);
+
+                Color back = sel ? SelBack : hov ? HoverBack : Color.White;
+                using (GraphicsPath path = Rounded(card, 6))
+                using (SolidBrush b = new SolidBrush(back))
+                    e.Graphics.FillPath(b, path);
+                if (sel)
+                    using (SolidBrush b = new SolidBrush(Accent))
+                        e.Graphics.FillRectangle(b, card.X, card.Y + 12, 3, card.Height - 24);
+
+                // avatar chip: first character on a hue derived from the server name
+                string label = string.IsNullOrEmpty(en.Server) ? "?" : en.Server.Substring(0, 1).ToUpperInvariant();
+                int hue = 0;
+                foreach (char c in en.Server ?? "") hue = hue * 31 + c;
+                Color chipBack = AvatarHues[(hue & 0x7fffffff) % AvatarHues.Length];
+                Rectangle chip = new Rectangle(card.X + 12, card.Y + 13, 28, 28);
+                using (GraphicsPath path = Rounded(chip, 7))
+                using (SolidBrush b = new SolidBrush(chipBack))
+                    e.Graphics.FillPath(b, path);
+                TextRenderer.DrawText(e.Graphics, label, AvatarFont, chip, Color.White,
+                    TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter);
+
+                int tx = chip.Right + 14;
+                int tw = card.Right - tx - 96;
+                TextRenderer.DrawText(e.Graphics, en.Server, NameFont,
+                    new Rectangle(tx, card.Y + 8, tw, 20), Ink,
+                    TextFormatFlags.EndEllipsis | TextFormatFlags.SingleLine);
+                if (!string.IsNullOrEmpty(en.User))
+                    TextRenderer.DrawText(e.Graphics, en.User, MetaFont,
+                        new Rectangle(tx, card.Y + 31, tw, 16), Sub,
+                        TextFormatFlags.EndEllipsis | TextFormatFlags.SingleLine);
+                if (!hov)
+                    TextRenderer.DrawText(e.Graphics, en.Last.ToString("yyyy-MM-dd HH:mm"), MetaFont,
+                        new Rectangle(card.Right - 150, card.Y + 31, 138, 16), Sub,
+                        TextFormatFlags.Right | TextFormatFlags.SingleLine);
+                else
+                {
+                    // hover swaps the timestamp for edit/delete actions
+                    TextRenderer.DrawText(e.Graphics, "", GlyphFont,
+                        new Rectangle(card.Right - 72, card.Y + 13, 28, 28), Sub,
+                        TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter);
+                    TextRenderer.DrawText(e.Graphics, "", GlyphFont,
+                        new Rectangle(card.Right - 38, card.Y + 13, 28, 28), Sub,
+                        TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter);
+                }
+            }
+
+            private static GraphicsPath Rounded(Rectangle r, int rad)
+            {
+                var p = new GraphicsPath();
+                int d = rad * 2;
+                p.AddArc(r.X, r.Y, d, d, 180, 90);
+                p.AddArc(r.Right - d, r.Y, d, d, 270, 90);
+                p.AddArc(r.Right - d, r.Bottom - d, d, d, 0, 90);
+                p.AddArc(r.X, r.Bottom - d, d, d, 90, 90);
+                p.CloseFigure();
+                return p;
+            }
+        }
+
         private readonly Dictionary<TabPage, Session> _sessions = new Dictionary<TabPage, Session>();
 
         public MainForm(string[] args)
@@ -1131,35 +1278,67 @@ namespace RdpTabs
 
             // start page: recent connections, shown while no session is open
             _startPanel = new Panel { Dock = DockStyle.Fill, Visible = false, BackColor = Color.White };
+            var startInner = new Panel { Dock = DockStyle.Fill, BackColor = Color.White };
             var startHeading = new Label
             {
                 Text = "Recent connections",
-                Font = new Font("Segoe UI", 12F),
-                ForeColor = Color.FromArgb(31, 31, 31),
+                Font = new Font("Segoe UI Semibold", 14.5F),
+                ForeColor = Color.FromArgb(27, 27, 27),
                 BackColor = Color.Transparent,
-                Location = new Point(0, 12),
+                Location = new Point(24, 18),
                 AutoSize = true
             };
-            _historyList = new ListView
+            _startCount = new Label
             {
-                View = View.Details,
-                FullRowSelect = true,
-                MultiSelect = false,
-                Dock = DockStyle.Fill
+                ForeColor = Color.FromArgb(110, 110, 110),
+                BackColor = Color.Transparent,
+                Location = new Point(24, 50),
+                AutoSize = true
             };
-            _historyList.Columns.Add("Server", 220);
-            _historyList.Columns.Add("User", 180);
-            _historyList.Columns.Add("Last connected", 160);
-            _historyList.ItemActivate += delegate { OpenSelectedHistory(); };
+            var newConnBtn = MakeAccentButton("+  New connection", new Size(148, 32));
+            newConnBtn.Location = new Point(ClientSize.Width - 24 - 148, 18);
+            newConnBtn.Anchor = AnchorStyles.Top | AnchorStyles.Right;
+            newConnBtn.Click += delegate { OpenConnect(null, null, null); };
+            var headerDivider = new Label
+            {
+                BackColor = Color.FromArgb(232, 232, 232),
+                Location = new Point(24, 78),
+                Size = new Size(ClientSize.Width - 48, 1),
+                Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right
+            };
+            _historyList = new RecentList { Dock = DockStyle.Fill };
+            _historyList.DoubleClick += delegate { OpenSelectedHistory(); };
             _historyList.KeyDown += delegate(object s, KeyEventArgs e)
             {
+                if (e.KeyCode == Keys.Enter)
+                {
+                    OpenSelectedHistory();
+                    e.Handled = true;
+                    e.SuppressKeyPress = true;
+                }
                 if (e.KeyCode == Keys.Delete) DeleteSelectedHistory();
             };
+            _historyList.MouseMove += delegate(object s, MouseEventArgs e)
+            {
+                if (_historyList.UpdateHover(e.Location))
+                    _historyList.Cursor = _historyList.HoverIndex >= 0 ? Cursors.Hand : Cursors.Default;
+            };
+            _historyList.MouseLeave += delegate { _historyList.ClearHover(); };
             _historyList.MouseClick += delegate(object s, MouseEventArgs e)
             {
-                if (e.Button != MouseButtons.Right) return;
-                ListViewItem hit = _historyList.HitTest(e.Location).Item;
-                if (hit != null) hit.Selected = true;   // right-click selects, then menu acts on it
+                int idx = _historyList.IndexFromPoint(e.Location);
+                if (idx < 0) return;
+                if (e.Button == MouseButtons.Left)
+                {
+                    RecentList.RowHit hit = _historyList.HitRow(idx, e.Location);
+                    if (hit == RecentList.RowHit.Edit) { _historyList.SelectedIndex = idx; EditSelectedHistory(); }
+                    else if (hit == RecentList.RowHit.Delete) { _historyList.SelectedIndex = idx; DeleteSelectedHistory(); }
+                    else _historyList.SelectedIndex = idx;
+                }
+                else if (e.Button == MouseButtons.Right)
+                {
+                    _historyList.SelectedIndex = idx;   // right-click selects, then menu acts on it
+                }
             };
             var historyMenu = new ContextMenuStrip();
             historyMenu.Items.Add("Connect", null, delegate { OpenSelectedHistory(); });
@@ -1168,33 +1347,50 @@ namespace RdpTabs
             historyMenu.Items.Add(new ToolStripSeparator());
             historyMenu.Items.Add("Clear all", null, delegate { ClearAllHistory(); });
             _historyList.ContextMenuStrip = historyMenu;
-            _noHistory = new Label
+            var listHost = new Panel { Dock = DockStyle.Fill, Padding = new Padding(16, 12, 16, 16), BackColor = Color.White };
+            listHost.Controls.Add(_historyList);
+            // empty state: an invitation to act, not an apology
+            _emptyPanel = new Panel { Dock = DockStyle.Fill, BackColor = Color.White, Visible = false };
+            var emptyTitle = new Label
             {
-                Text = "No recent connections. Use the \"New connection\" button above to start.",
-                ForeColor = Color.FromArgb(150, 150, 150),
+                Text = "No connections yet",
+                Font = new Font("Segoe UI Semibold", 13F),
+                ForeColor = Color.FromArgb(27, 27, 27),
                 BackColor = Color.Transparent,
-                Location = new Point(0, 48),
                 AutoSize = true
             };
-            var startInner = new Panel
+            var emptyBody = new Label
             {
-                Dock = DockStyle.Fill,
-                BackColor = Color.White,
-                Padding = new Padding(24, 56, 24, 20)
+                Text = "Connect to a machine and it will appear here.",
+                ForeColor = Color.FromArgb(110, 110, 110),
+                BackColor = Color.Transparent,
+                AutoSize = true
             };
-            startInner.Controls.Add(_historyList);
-            var newConnBtn = new Button
+            var emptyBtn = MakeAccentButton("+  New connection", new Size(148, 32));
+            emptyBtn.Click += delegate { OpenConnect(null, null, null); };
+            _emptyPanel.Controls.Add(emptyTitle);
+            _emptyPanel.Controls.Add(emptyBody);
+            _emptyPanel.Controls.Add(emptyBtn);
+            EventHandler recenterEmpty = delegate
             {
-                Text = "New connection",
-                Size = new Size(120, 30),
-                Location = new Point(76, 10),
-                Anchor = AnchorStyles.Top | AnchorStyles.Right,
-                UseVisualStyleBackColor = true
+                Size ts = TextRenderer.MeasureText(emptyTitle.Text, emptyTitle.Font);
+                Size bs = TextRenderer.MeasureText(emptyBody.Text, emptyBody.Font);
+                int total = ts.Height + 10 + bs.Height + 24 + emptyBtn.Height;
+                int y = Math.Max(16, (_emptyPanel.Height - total) / 2 - 24);
+                emptyTitle.Location = new Point((_emptyPanel.Width - ts.Width) / 2, y);
+                emptyBody.Location = new Point((_emptyPanel.Width - bs.Width) / 2, y + ts.Height + 10);
+                emptyBtn.Location = new Point((_emptyPanel.Width - emptyBtn.Width) / 2, y + ts.Height + 10 + bs.Height + 24);
             };
-            newConnBtn.Click += delegate { OpenConnect(null, null, null); };
-            startInner.Controls.Add(newConnBtn);
-            startInner.Controls.Add(startHeading);
-            startInner.Controls.Add(_noHistory);
+            _emptyPanel.Resize += recenterEmpty;
+            recenterEmpty(null, null);
+            var header = new Panel { Dock = DockStyle.Top, Height = 80, BackColor = Color.White };
+            header.Controls.Add(startHeading);
+            header.Controls.Add(_startCount);
+            header.Controls.Add(newConnBtn);
+            header.Controls.Add(headerDivider);
+            startInner.Controls.Add(listHost);       // Dock=Fill first: docks yield to the Top band
+            startInner.Controls.Add(_emptyPanel);
+            startInner.Controls.Add(header);
             _startPanel.Controls.Add(startInner);
 
             // Moving between monitors of different DPI keeps the logical size, so no
@@ -2013,8 +2209,7 @@ namespace RdpTabs
 
         private void OpenSelectedHistory()
         {
-            if (_historyList.SelectedItems.Count == 0) return;
-            var e = _historyList.SelectedItems[0].Tag as HistoryStore.Entry;
+            HistoryStore.Entry e = SelectedHistoryEntry();
             if (e == null) return;
             // same server already open: just switch to it instead of duplicating
             Session open = FindOpenSessionByServer(e.Server);
@@ -2063,6 +2258,22 @@ namespace RdpTabs
             _addTabMark.BringToFront();
         }
 
+        private static Button MakeAccentButton(string text, Size size)
+        {
+            var b = new Button
+            {
+                Text = text,
+                Size = size,
+                FlatStyle = FlatStyle.Flat,
+                ForeColor = Color.White,
+                BackColor = Color.FromArgb(15, 108, 189),
+                Font = new Font("Segoe UI Semibold", 9.25F),
+                Cursor = Cursors.Hand
+            };
+            b.FlatAppearance.BorderSize = 0;
+            return b;
+        }
+
         private void RefreshStartPage()
         {
             if (_fullscreen) return;
@@ -2072,32 +2283,34 @@ namespace RdpTabs
             if (!show) return;
 
             LayoutTabOverlays();
+            _historyList.ClearHover();
+            _historyList.BeginUpdate();
             _historyList.Items.Clear();
             List<HistoryStore.Entry> items = HistoryStore.Load();
-            _noHistory.Visible = items.Count == 0;
+            foreach (HistoryStore.Entry e in items) _historyList.Items.Add(e);   // carry the whole entry for the handlers
+            _historyList.EndUpdate();
+            _startCount.Text = items.Count == 0 ? "" : items.Count + (items.Count == 1 ? " machine" : " machines");
             _historyList.Visible = items.Count > 0;
-            foreach (HistoryStore.Entry e in items)
-            {
-                var it = new ListViewItem(e.Server);
-                it.Tag = e;   // carry the whole entry (incl. protected password) for the double-click handler
-                it.SubItems.Add(e.User);
-                it.SubItems.Add(e.Last.ToString("yyyy-MM-dd HH:mm"));
-                _historyList.Items.Add(it);
-            }
+            _emptyPanel.Visible = items.Count == 0;
+        }
+
+        private HistoryStore.Entry SelectedHistoryEntry()
+        {
+            int i = _historyList.SelectedIndex;
+            if (i < 0 || i >= _historyList.Items.Count) return null;
+            return _historyList.Items[i] as HistoryStore.Entry;
         }
 
         private void EditSelectedHistory()
         {
-            if (_historyList.SelectedItems.Count == 0) return;
-            var e = _historyList.SelectedItems[0].Tag as HistoryStore.Entry;
+            HistoryStore.Entry e = SelectedHistoryEntry();
             if (e == null) return;
             OpenConnect(e.Server, e.User, HistoryStore.Decrypt(e.ProtectedPassword));
         }
 
         private void DeleteSelectedHistory()
         {
-            if (_historyList.SelectedItems.Count == 0) return;
-            var e = _historyList.SelectedItems[0].Tag as HistoryStore.Entry;
+            HistoryStore.Entry e = SelectedHistoryEntry();
             if (e == null) return;
             DialogResult r = MessageBox.Show(this,
                 "Delete the history entry for \"" + e.Server + "\"? (saved password included)",
