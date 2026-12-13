@@ -369,6 +369,15 @@ namespace RdpTabs
             CancelButton = cancel;
 
             Controls.Add(new Label { Location = new Point(20, 290), Size = new Size(398, 1), BackColor = Color.FromArgb(229, 229, 229) });
+
+            _dpiKeepSize = Size;   // the authored size; kept on every screen
+            Log.W("connect form ctor: size=" + Size.Width + "x" + Size.Height
+                  + " client=" + ClientSize.Width + "x" + ClientSize.Height
+                  + " deviceDpi=" + DeviceDpi
+                  + " autoScale=" + AutoScaleMode
+                  + " dims=" + AutoScaleDimensions
+                  + " curDims=" + CurrentAutoScaleDimensions
+                  + " kryptonFactor=" + FactorDpiX.ToString("F2"));
         }
 
         // fills Server/User/Password from the history entry picked in the Recent combo
@@ -381,6 +390,46 @@ namespace RdpTabs
             string pwd = HistoryStore.Decrypt(e.ProtectedPassword);
             _password.Text = pwd ?? "";
             _savePwd.Checked = pwd != null;
+        }
+
+        // Per-monitor DPI: this dialog is pixel-authored at the 96-DPI baseline
+        // and looks correct on a 100% screen as designed and slightly compact
+        // on the 125% main screen (the approved look). The only breaker was
+        // WinForms auto-applying the OS-suggested rect on WM_DPICHANGED —
+        // shrinking the window on a lower-DPI screen while the 96-authored
+        // children stay put, which clipped. So: no scaling at all; keep the
+        // authored size on every screen and just re-center where the OS
+        // wanted the window (deferred, so the restore lands after Krypton's
+        // own WM_DPICHANGED post-processing).
+        private const int WM_DPICHANGED = 0x02E0;
+        // captured at construction (the authored size). Krypton's own async
+        // post-crossing restore returns to this same creation size, so our
+        // restore and Krypton's agree instead of fighting; the log-verified
+        // capture-at-first-crossing variant poisoned itself with the already
+        // shrunk 357x310 (the suggested rect applied before our handler).
+        private readonly Size _dpiKeepSize;
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct DpiRect { public int Left; public int Top; public int Right; public int Bottom; }
+
+        protected override void WndProc(ref Message m)
+        {
+            if (m.Msg == WM_DPICHANGED)
+            {
+                int newDpi = (int)(m.WParam.ToInt64() & 0xFFFF);
+                DpiRect r = (DpiRect)Marshal.PtrToStructure(m.LParam, typeof(DpiRect));
+                int cx = (r.Left + r.Right) / 2, cy = (r.Top + r.Bottom) / 2;
+                Log.W("connect form WM_DPICHANGED -> " + newDpi + " dpi; arrival size " + Size.Width + "x" + Size.Height
+                      + " deviceDpi=" + DeviceDpi + " kryptonFactor=" + FactorDpiX.ToString("F2")
+                      + "; keeping " + _dpiKeepSize.Width + "x" + _dpiKeepSize.Height);
+                BeginInvoke((MethodInvoker)delegate
+                {
+                    Bounds = new Rectangle(cx - _dpiKeepSize.Width / 2, cy - _dpiKeepSize.Height / 2,
+                                           _dpiKeepSize.Width, _dpiKeepSize.Height);
+                    Log.W("connect form keep-size applied, size now " + Size.Width + "x" + Size.Height);
+                });
+            }
+            base.WndProc(ref m);
         }
 
         private Krypton.Toolkit.KryptonTextBox MakeField(string label, int y, string text, int tabIndex)
