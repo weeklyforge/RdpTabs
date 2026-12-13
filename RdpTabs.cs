@@ -519,6 +519,7 @@ namespace RdpTabs
         public Action<TabPage> SwitchRequested;
         public Action CloseActiveRequested;       // caption ✕: close the session on screen
         public Action<TabPage> ChipCloseRequested; // tab right-click: close that session
+        public Action<TabPage> ChipReconnectRequested; // tab right-click: reconnect a dropped session
         public Action NewRequested;
         public Action MinimizeRequested;
         public Action RestoreRequested;
@@ -997,6 +998,8 @@ namespace RdpTabs
                     {
                         var menu = new ContextMenuStrip();
                         TabPage pg = c.Page;
+                        if (c.State == 0)   // reconnect only makes sense for a dropped session
+                            menu.Items.Add("Reconnect", null, delegate { if (ChipReconnectRequested != null) ChipReconnectRequested(pg); });
                         menu.Items.Add("Close", null, delegate { if (ChipCloseRequested != null) ChipCloseRequested(pg); });
                         menu.Show(this, e.Location);
                         return;
@@ -1127,6 +1130,7 @@ namespace RdpTabs
             public bool LoggedIn;
             public string Server;
             public string UserName;
+            public string Domain;
             public string Password;
             public bool SavePassword;
             public int ResizeRetries;
@@ -1458,6 +1462,11 @@ namespace RdpTabs
             };
             _bar.CloseActiveRequested = delegate { if (_fsSession != null) ConfirmCloseSession(_fsSession.Page); };
             _bar.ChipCloseRequested = delegate(TabPage page) { ConfirmCloseSession(page); };
+            _bar.ChipReconnectRequested = delegate(TabPage page)
+            {
+                Session s;
+                if (_sessions.TryGetValue(page, out s)) ReconnectSession(s);
+            };
             _bar.NewRequested = delegate { OpenConnect(null, null, null); };
             _bar.MinimizeRequested = delegate { WindowState = FormWindowState.Minimized; };
             _bar.RestoreRequested = delegate { ExitFullscreen(); Activate(); };   // un-maximize == leave fullscreen
@@ -2129,7 +2138,13 @@ namespace RdpTabs
                     if (r != DialogResult.OK) return;
                     if (dlg.Server.Length == 0) return;
                     Session open = FindOpenSessionByServer(dlg.Server);
-                    if (open != null) { FocusSession(open); return; }   // same server already open: switch to it
+                    if (open != null)
+                    {
+                        FocusSession(open);
+                        // retrying a dropped server from "+" reconnects it instead of a silent no-op
+                        if (SafeConnected(open.Ocx) == 0) ReconnectSession(open);
+                        return;
+                    }
                     AddSession(dlg.Server, dlg.UserName, dlg.Password, dlg.Domain, dlg.SavePassword);
                 }
             }
@@ -2186,6 +2201,7 @@ namespace RdpTabs
             _sessions.Add(page, session);
             session.Server = server;
             session.UserName = user;
+            session.Domain = domain;
             session.Password = password;
             session.SavePassword = savePassword;
             RefreshBarChips(true);
@@ -2239,47 +2255,8 @@ namespace RdpTabs
                     session.Ocx = ocx;
                     HookEvents(session, this);
 
-                    // Configure everything BEFORE Connect (mstsc's own order).
-                    ocx.Server = server;
-                    if (user.Length > 0) ocx.UserName = user;
-                    if (domain.Length > 0) ocx.Domain = domain;
-
-                    // Log the raw defaults before we touch them (evidence for the docs).
-                    Log.W(string.Format("defaults '{0}': KeyboardHookMode={1} EnableCredSspSupport={2} AuthenticationLevel={3}",
-                        server,
-                        SafeGet(delegate { return (object)ocx.SecuredSettings.KeyboardHookMode; }),
-                        SafeGet(delegate { return (object)ocx.AdvancedSettings2.EnableCredSspSupport; }),
-                        SafeGet(delegate { return (object)ocx.AdvancedSettings2.AuthenticationLevel; })));
-
-                    // Match mstsc defaults: give the control a desktop size.
-                    TrySet(delegate { ocx.DesktopWidth = Math.Max(800, rdp.Width); }, "DesktopWidth");
-                    TrySet(delegate { ocx.DesktopHeight = Math.Max(600, rdp.Height); }, "DesktopHeight");
-                    TrySet(delegate { ocx.ColorDepth = 32; }, "ColorDepth");
-                    TrySet(delegate { ocx.AdvancedSettings2.SmartSizing = true; }, "SmartSizing");
-                    TrySet(delegate { ocx.AdvancedSettings2.RDPPort = 3389; }, "RDPPort");
-                    // The raw control does NOT request NLA unless told to (mstsc sets
-                    // enablecredsspsupport:i:1). Without it an NLA-only server rejects
-                    // the connection with reason 2825 "requires NLA ... not supported".
-                    TrySet(delegate { ocx.AdvancedSettings2.EnableCredSspSupport = true; }, "EnableCredSspSupport");
-                    // Measured 2026-12-11: with the default mode (2) the Win key and
-                    // Win+R stay on the local machine in windowed mode. Mode 1 asks
-                    // the control to take those combinations and forward them.
-                    TrySet(delegate { ocx.SecuredSettings.KeyboardHookMode = 1; }, "KeyboardHookMode=1");
-                    if (password.Length > 0)
-                        TrySet(delegate { ocx.AdvancedSettings2.ClearTextPassword = password; }, "ClearTextPassword");
-
-                    // Log the effective config so a mismatch is visible.
-                    Log.W(string.Format(
-                        "cfg '{0}': server={1} user='{2}' desk={3}x{4} depth={5}",
-                        server, SafeGet(() => (string)ocx.Server),
-                        SafeGet(() => (string)ocx.UserName),
-                        SafeGet(() => (int)ocx.DesktopWidth),
-                        SafeGet(() => (int)ocx.DesktopHeight),
-                        SafeGet(() => (int)ocx.ColorDepth)));
-
-                    ocx.Connect();
+                    ConfigureAndConnect(session);
                     if (_fullscreen) SwitchFullscreenTo(page);   // auto-switch to the newly connected session
-                    Log.W("Connect() returned; Connected=" + SafeConnected(ocx));
                 }
                 catch (Exception ex)
                 {
@@ -2287,6 +2264,78 @@ namespace RdpTabs
                     MessageBox.Show(this, ex.ToString(), "Connect failed");
                 }
             });
+        }
+
+        // Configure everything BEFORE Connect (mstsc's own order), then dial.
+        // Shared by the first connect (AddSession) and a manual reconnect: the
+        // OCX keeps its state after a disconnect and accepts a fresh Connect()
+        // on the same instance (what mstsc does when you retry a dropped tab).
+        private static void ConfigureAndConnect(Session s)
+        {
+            dynamic ocx = s.Ocx;
+            ocx.Server = s.Server;
+            if (s.UserName.Length > 0) ocx.UserName = s.UserName;
+            if (s.Domain.Length > 0) ocx.Domain = s.Domain;
+
+            // Log the raw defaults before we touch them (evidence for the docs).
+            Log.W(string.Format("defaults '{0}': KeyboardHookMode={1} EnableCredSspSupport={2} AuthenticationLevel={3}",
+                s.Server,
+                SafeGet(delegate { return (object)ocx.SecuredSettings.KeyboardHookMode; }),
+                SafeGet(delegate { return (object)ocx.AdvancedSettings2.EnableCredSspSupport; }),
+                SafeGet(delegate { return (object)ocx.AdvancedSettings2.AuthenticationLevel; })));
+
+            // Match mstsc defaults: give the control a desktop size.
+            TrySet(delegate { ocx.DesktopWidth = Math.Max(800, s.Rdp.Width); }, "DesktopWidth");
+            TrySet(delegate { ocx.DesktopHeight = Math.Max(600, s.Rdp.Height); }, "DesktopHeight");
+            TrySet(delegate { ocx.ColorDepth = 32; }, "ColorDepth");
+            TrySet(delegate { ocx.AdvancedSettings2.SmartSizing = true; }, "SmartSizing");
+            TrySet(delegate { ocx.AdvancedSettings2.RDPPort = 3389; }, "RDPPort");
+            // The raw control does NOT request NLA unless told to (mstsc sets
+            // enablecredsspsupport:i:1). Without it an NLA-only server rejects
+            // the connection with reason 2825 "requires NLA ... not supported".
+            TrySet(delegate { ocx.AdvancedSettings2.EnableCredSspSupport = true; }, "EnableCredSspSupport");
+            // Measured 2026-12-11: with the default mode (2) the Win key and
+            // Win+R stay on the local machine in windowed mode. Mode 1 asks
+            // the control to take those combinations and forward them.
+            TrySet(delegate { ocx.SecuredSettings.KeyboardHookMode = 1; }, "KeyboardHookMode=1");
+            if (s.Password.Length > 0)
+                TrySet(delegate { ocx.AdvancedSettings2.ClearTextPassword = s.Password; }, "ClearTextPassword");
+
+            // Log the effective config so a mismatch is visible.
+            Log.W(string.Format(
+                "cfg '{0}': server={1} user='{2}' desk={3}x{4} depth={5}",
+                s.Server, SafeGet(() => (string)ocx.Server),
+                SafeGet(() => (string)ocx.UserName),
+                SafeGet(() => (int)ocx.DesktopWidth),
+                SafeGet(() => (int)ocx.DesktopHeight),
+                SafeGet(() => (int)ocx.ColorDepth)));
+
+            ocx.Connect();
+            Log.W("Connect() returned; Connected=" + SafeConnected(ocx));
+        }
+
+        // Manual reconnect from a tab right-click: only meaningful for a session
+        // that has dropped (Connected == 0); reuses the same OCX instance.
+        private void ReconnectSession(Session s)
+        {
+            if (s == null || !_sessions.ContainsValue(s) || s.Ocx == null) return;
+            int c = SafeConnected(s.Ocx);
+            if (c != 0)
+            {
+                Log.W("reconnect ignored: session is " + (c == 1 ? "connected" : "connecting"));
+                return;
+            }
+            Log.W("manual reconnect: " + Convert.ToString(s.Page.Tag));
+            try
+            {
+                s.LastError = null;
+                ConfigureAndConnect(s);
+            }
+            catch (Exception ex)
+            {
+                Log.W("reconnect threw: " + ex);
+                MessageBox.Show(this, ex.ToString(), "Reconnect failed");
+            }
         }
 
         private static T SafeGet<T>(Func<T> f)
@@ -2300,7 +2349,13 @@ namespace RdpTabs
             if (e == null) return;
             // same server already open: just switch to it instead of duplicating
             Session open = FindOpenSessionByServer(e.Server);
-            if (open != null) { FocusSession(open); return; }
+            if (open != null)
+            {
+                FocusSession(open);
+                // dropped session: clicking its history row brings it back
+                if (SafeConnected(open.Ocx) == 0) ReconnectSession(open);
+                return;
+            }
             string pwd = HistoryStore.Decrypt(e.ProtectedPassword);
             if (pwd != null)
                 AddSession(e.Server, e.User, pwd, "", true);   // saved password: one-click connect
@@ -2709,6 +2764,9 @@ namespace RdpTabs
                 {
                     var page = _tabs.TabPages[i];
                     var menu = new ContextMenuStrip();
+                    Session s;
+                    if (_sessions.TryGetValue(page, out s) && s.Ocx != null && SafeConnected(s.Ocx) == 0)
+                        menu.Items.Add("Reconnect", null, delegate { ReconnectSession(s); });
                     menu.Items.Add("Close", null, delegate { CloseSession(page); });
                     menu.Show(_tabs, e.Location);
                     return;
