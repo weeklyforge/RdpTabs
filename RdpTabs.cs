@@ -75,6 +75,36 @@ namespace RdpTabs
             // negotiates only SSL3/TLS1.0 and every HTTPS call to GitHub died
             // with "Could not create SSL/TLS secure channel". Opt in to TLS 1.2.
             ServicePointManager.SecurityProtocol |= SecurityProtocolType.Tls12;
+            // UI framework DLLs ship embedded in this exe as managed resources so
+            // the released exe stays a single file (the self-update swaps exactly
+            // that one file). This hook materializes one on first use; when a plain
+            // DLL sits next to the exe (dev tree) the normal probe wins first.
+            AppDomain.CurrentDomain.AssemblyResolve += delegate(object s, ResolveEventArgs e)
+            {
+                try
+                {
+                    string simple = new AssemblyName(e.Name).Name;
+                    using (var rs = Assembly.GetExecutingAssembly().GetManifestResourceStream(simple + ".dll"))
+                    {
+                        if (rs == null) return null;
+                        var buf = new byte[rs.Length];
+                        int read = 0;
+                        while (read < buf.Length)
+                        {
+                            int n = rs.Read(buf, read, buf.Length - read);
+                            if (n <= 0) break;
+                            read += n;
+                        }
+                        Log.W(simple + " resolved from embedded resource (" + read + " bytes)");
+                        return Assembly.Load(buf);
+                    }
+                }
+                catch (Exception ex)
+                {
+                    Log.W("embedded assembly load failed: " + ex.Message);
+                    return null;
+                }
+            };
             Log.W("==== start ====");
             Log.W("process bits: " + (IntPtr.Size == 8 ? "64-bit" : "32-bit")
                   + "  Is64BitProcess=" + Environment.Is64BitProcess);
@@ -172,14 +202,43 @@ namespace RdpTabs
         }
     }
 
-    internal sealed class ConnectForm : Form
+    // The app's single visual language: white surfaces, near-black ink,
+    // hairline dividers and exactly one accent (#0F6CBD, the start page's
+    // "+ New" blue) used in solid fills — no gradients anywhere.
+    internal static class UiTheme
     {
-        private readonly TextBox _server;
-        private readonly TextBox _user;
-        private readonly TextBox _password;
-        private readonly TextBox _domain;
-        private CheckBox _savePwd;
-        private ComboBox _recent;
+        public static readonly Color AccentRest = Color.FromArgb(15, 108, 189);
+        public static readonly Color AccentHover = Color.FromArgb(27, 123, 209);
+        public static readonly Color AccentDown = Color.FromArgb(12, 87, 160);
+
+        public static void AccentState(Krypton.Toolkit.PaletteTriple st, Color back)
+        {
+            AccentState(st.Back, st.Border, st.Content, back);
+        }
+
+        public static void AccentState(Krypton.Toolkit.PaletteTripleRedirect st, Color back)
+        {
+            AccentState(st.Back, st.Border, st.Content, back);
+        }
+
+        public static void AccentState(Krypton.Toolkit.PaletteBack back, Krypton.Toolkit.PaletteBorder border, Krypton.Toolkit.PaletteContent content, Color fill)
+        {
+            back.ColorStyle = Krypton.Toolkit.PaletteColorStyle.Solid;
+            back.Color1 = fill;
+            border.ColorStyle = Krypton.Toolkit.PaletteColorStyle.Solid;
+            border.Color1 = fill;
+            content.ShortText.Color1 = Color.White;
+        }
+    }
+
+    internal sealed class ConnectForm : Krypton.Toolkit.KryptonForm
+    {
+        private readonly Krypton.Toolkit.KryptonTextBox _server;
+        private readonly Krypton.Toolkit.KryptonTextBox _user;
+        private readonly Krypton.Toolkit.KryptonTextBox _password;
+        private readonly Krypton.Toolkit.KryptonTextBox _domain;
+        private Krypton.Toolkit.KryptonCheckBox _savePwd;
+        private Krypton.Toolkit.KryptonComboBox _recent;
         private readonly List<HistoryStore.Entry> _recentEntries = new List<HistoryStore.Entry>();
 
         public string Server { get { return _server.Text.Trim(); } }
@@ -190,8 +249,6 @@ namespace RdpTabs
 
         private static readonly Color Ink = Color.FromArgb(31, 31, 31);
         private static readonly Color SecondaryInk = Color.FromArgb(96, 96, 96);
-        private static readonly Color HintInk = Color.FromArgb(150, 150, 150);
-        private static readonly Color Divider = Color.FromArgb(229, 229, 229);
 
         public ConnectForm(string presetServer, string presetUser, string presetPassword)
         {
@@ -203,17 +260,18 @@ namespace RdpTabs
             ShowIcon = false;
             StartPosition = FormStartPosition.CenterParent;
             Font = new Font("Segoe UI", 9F);
-            AutoScaleMode = AutoScaleMode.Dpi;
-            BackColor = Color.White;
-            ClientSize = new Size(440, 348);
+            // white form surface — the dialog speaks the start page's visual
+            // language: white body, near-black ink, hairline dividers, one accent
+            PaletteMode = Krypton.Toolkit.PaletteMode.Microsoft365White;
+            ClientSize = new Size(440, 352);
 
             Controls.Add(new Label
             {
                 Text = "Connect to a remote desktop",
-                Font = new Font("Segoe UI", 12F),
+                Font = new Font("Segoe UI Semibold", 11.75F),
                 ForeColor = Ink,
                 BackColor = Color.Transparent,
-                Location = new Point(20, 16),
+                Location = new Point(20, 14),
                 AutoSize = true
             });
 
@@ -222,15 +280,15 @@ namespace RdpTabs
                 Text = "Recent",
                 ForeColor = SecondaryInk,
                 BackColor = Color.Transparent,
-                Location = new Point(20, 48),
+                Location = new Point(20, 46),
                 Size = new Size(92, 20),
                 TextAlign = ContentAlignment.MiddleRight
             };
-            _recent = new ComboBox
+            _recent = new Krypton.Toolkit.KryptonComboBox
             {
                 DropDownStyle = ComboBoxStyle.DropDownList,
-                Location = new Point(122, 44),
-                Size = new Size(298, 24),
+                Location = new Point(122, 42),
+                Size = new Size(298, 26),
                 TabIndex = 0
             };
             var recentEntries = HistoryStore.Load();
@@ -254,19 +312,26 @@ namespace RdpTabs
                 if (preselect >= 0) _recent.SelectedIndex = preselect;
             }
 
-            _server = MakeField("Server", 102, presetServer ?? "", 1);
-            _user = MakeField("User name", 144, presetUser ?? "", 2);
-            _password = MakeField("Password", 186, presetPassword ?? "", 3);
+            _server = MakeField("Server", 98, presetServer ?? "", 1);
+            _user = MakeField("User name", 152, presetUser ?? "", 2);
+            _password = MakeField("Password", 194, presetPassword ?? "", 3);
             _password.UseSystemPasswordChar = true;
-            _domain = MakeField("Domain", 228, "", 4);
+            _domain = MakeField("Domain", 236, "", 4);
 
-            _savePwd = new CheckBox
+            Controls.Add(new Label
+            {
+                Text = "host or host:port (3389 by default)",
+                Font = new Font("Segoe UI", 8.25F),
+                ForeColor = Color.FromArgb(150, 150, 150),
+                BackColor = Color.Transparent,
+                Location = new Point(122, 127),
+                AutoSize = true
+            });
+
+            _savePwd = new Krypton.Toolkit.KryptonCheckBox
             {
                 Text = "Save password",
-                ForeColor = SecondaryInk,
-                BackColor = Color.Transparent,
-                Location = new Point(122, 262),
-                AutoSize = true,
+                Location = new Point(122, 266),
                 TabIndex = 6,
                 Checked = !string.IsNullOrEmpty(presetPassword)
             };
@@ -277,40 +342,33 @@ namespace RdpTabs
             if (recentEntries.Count > 0)
                 _recent.SelectedIndexChanged += delegate { FillFromRecent(); };
 
-            Controls.Add(new Label
-            {
-                Text = "host or host:port (3389 by default)",
-                Font = new Font("Segoe UI", 8.25F),
-                ForeColor = HintInk,
-                BackColor = Color.Transparent,
-                Location = new Point(122, 129),
-                AutoSize = true
-            });
-
-            var connect = new Button
+            var connect = new Krypton.Toolkit.KryptonButton
             {
                 Text = "Connect",
                 DialogResult = DialogResult.OK,
-                Location = new Point(226, 290),
+                Location = new Point(226, 298),
                 Size = new Size(92, 30),
-                TabIndex = 7,
-                UseVisualStyleBackColor = true
+                TabIndex = 7
             };
-            var cancel = new Button
+            UiTheme.AccentState(connect.StateNormal, UiTheme.AccentRest);
+            UiTheme.AccentState(connect.StateTracking, UiTheme.AccentHover);
+            UiTheme.AccentState(connect.StatePressed, UiTheme.AccentDown);
+            UiTheme.AccentState(connect.OverrideDefault, UiTheme.AccentRest);
+            UiTheme.AccentState(connect.OverrideFocus, UiTheme.AccentHover);
+            var cancel = new Krypton.Toolkit.KryptonButton
             {
                 Text = "Cancel",
                 DialogResult = DialogResult.Cancel,
-                Location = new Point(326, 290),
+                Location = new Point(326, 298),
                 Size = new Size(92, 30),
-                TabIndex = 8,
-                UseVisualStyleBackColor = true
+                TabIndex = 8
             };
             Controls.Add(connect);
             Controls.Add(cancel);
             AcceptButton = connect;
             CancelButton = cancel;
 
-            Controls.Add(new Label { Location = new Point(20, 284), Size = new Size(398, 1), BackColor = Divider });
+            Controls.Add(new Label { Location = new Point(20, 290), Size = new Size(398, 1), BackColor = Color.FromArgb(229, 229, 229) });
         }
 
         // fills Server/User/Password from the history entry picked in the Recent combo
@@ -325,7 +383,7 @@ namespace RdpTabs
             _savePwd.Checked = pwd != null;
         }
 
-        private TextBox MakeField(string label, int y, string text, int tabIndex)
+        private Krypton.Toolkit.KryptonTextBox MakeField(string label, int y, string text, int tabIndex)
         {
             Controls.Add(new Label
             {
@@ -337,13 +395,18 @@ namespace RdpTabs
                 TextAlign = ContentAlignment.MiddleRight,
                 TabIndex = tabIndex
             });
-            var box = new TextBox
+            var box = new Krypton.Toolkit.KryptonTextBox
             {
                 Text = text,
                 Location = new Point(122, y),
-                Size = new Size(298, 25),
+                Size = new Size(298, 26),
                 TabIndex = tabIndex
             };
+            // light hairline border at rest, accent border while focused
+            box.StateNormal.Border.ColorStyle = Krypton.Toolkit.PaletteColorStyle.Solid;
+            box.StateNormal.Border.Color1 = Color.FromArgb(217, 217, 217);
+            box.StateActive.Border.ColorStyle = Krypton.Toolkit.PaletteColorStyle.Solid;
+            box.StateActive.Border.Color1 = UiTheme.AccentRest;
             Controls.Add(box);
             return box;
         }
@@ -2483,17 +2546,23 @@ namespace RdpTabs
 
         private static Button MakeAccentButton(string text, Size size)
         {
+            // native flat button + FlatAppearance states: a KryptonButton's state
+            // overrides do not render on a plain (non-KryptonForm) host — white on
+            // white. FlatAppearance gives the same accent trio with zero palette
+            // context dependency.
             var b = new Button
             {
                 Text = text,
                 Size = size,
                 FlatStyle = FlatStyle.Flat,
                 ForeColor = Color.White,
-                BackColor = Color.FromArgb(15, 108, 189),
+                BackColor = UiTheme.AccentRest,
                 Font = new Font("Segoe UI Semibold", 9.25F),
                 Cursor = Cursors.Hand
             };
             b.FlatAppearance.BorderSize = 0;
+            b.FlatAppearance.MouseOverBackColor = UiTheme.AccentHover;   // hover brightens
+            b.FlatAppearance.MouseDownBackColor = UiTheme.AccentDown;    // press darkens
             return b;
         }
 

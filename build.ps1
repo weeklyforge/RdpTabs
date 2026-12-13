@@ -11,6 +11,12 @@ Set-Content -Path (Join-Path $PSScriptRoot 'bin\Version.cs') `
 & $csc /nologo /target:winexe /platform:x64 /utf8output `
     /out:"$PSScriptRoot\bin\RdpTabs.exe" `
     /r:System.dll /r:System.Core.dll /r:System.Drawing.dll /r:System.Windows.Forms.dll /r:Microsoft.CSharp.dll /r:System.Security.dll `
+    /r:"$PSScriptRoot\libs\Krypton.Toolkit.dll" `
+    /res:"$PSScriptRoot\libs\Krypton.Toolkit.dll","Krypton.Toolkit.dll" `
+    /res:"$PSScriptRoot\libs\System.Memory.dll","System.Memory.dll" `
+    /res:"$PSScriptRoot\libs\System.Buffers.dll","System.Buffers.dll" `
+    /res:"$PSScriptRoot\libs\System.Runtime.CompilerServices.Unsafe.dll","System.Runtime.CompilerServices.Unsafe.dll" `
+    /res:"$PSScriptRoot\libs\System.Numerics.Vectors.dll","System.Numerics.Vectors.dll" `
     /win32manifest:"$PSScriptRoot\app.manifest" `
     /win32icon:"$PSScriptRoot\app.ico" `
     "$PSScriptRoot\bin\Version.cs" `

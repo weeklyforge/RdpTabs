@@ -1,0 +1,10 @@
+Krypton.Toolkit.dll 100.26.1.19 (lib/net48 build)
++ System.Memory.dll 4.5.5 (net461), System.Buffers.dll 4.5.1,
+  System.Runtime.CompilerServices.Unsafe.dll 4.7.1, System.Numerics.Vectors.dll 4.5.0
+Upstream: https://github.com/Krypton-Suite/Standard-Toolkit
+License: BSD-3-Clause (Krypton); MIT (System.* satellites)
+
+Vendored as plain DLLs so the build keeps running with the in-box csc
+(no NuGet / no SDK). RdpTabs' own code stays under the repo MIT license;
+Krypton remains BSD-3-Clause. Extracted from the official NuGet packages,
+unmodified.
