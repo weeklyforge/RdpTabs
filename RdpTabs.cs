@@ -574,9 +574,43 @@ namespace RdpTabs
         private static extern bool SetWindowPos(IntPtr hWnd, IntPtr hWndInsertAfter, int x, int y, int cx, int cy, uint flags);
         [DllImport("user32.dll")]
         private static extern IntPtr GetForegroundWindow();
+        [DllImport("user32.dll", CharSet = CharSet.Auto)]
+        private static extern int GetClassName(IntPtr hWnd, System.Text.StringBuilder lpClassName, int nMaxCount);
+        [DllImport("user32.dll")]
+        private static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint lpdwProcessId);
+
+        // Diagnostic: foreground window description (pid + class + hwnd) for the
+        // focus-trail logs. hwnd matters: the main form and this bar share the
+        // same process and the same WinForms window class.
+        private static string DescribeFg()
+        {
+            IntPtr h = GetForegroundWindow();
+            if (h == IntPtr.Zero) return "null";
+            uint pid;
+            GetWindowThreadProcessId(h, out pid);
+            var sb = new System.Text.StringBuilder(256);
+            GetClassName(h, sb, sb.Capacity);
+            return "pid=" + pid + " class=" + sb + " hwnd=" + h;
+        }
+
+        [DllImport("user32.dll")]
+        private static extern bool SetForegroundWindow(IntPtr hWnd);
+
         private static readonly IntPtr HwndTopmost = new IntPtr(-1);
         private static readonly IntPtr HwndNotTopmost = new IntPtr(-2);
-        private const uint SwpNoSize = 0x1, SwpNomove = 0x2, SwpNoActivate = 0x10;
+        private const uint SwpNoSize = 0x1, SwpNomove = 0x2, SwpNoActivate = 0x10, SwpNoZorder = 0x4;
+
+        // Position/size writes MUST carry SWP_NOACTIVATE: the plain WinForms
+        // Top/Left/Width setters call SetWindowPos without it, and a window op
+        // without that flag activates the window — WS_EX_NOACTIVATE only stops
+        // mouse-click activation. Measured 2026-12-13: after the user clicked
+        // back into the fullscreen session, the bar ended up foreground within
+        // ~100 ms and the session needed a second click. All bar geometry goes
+        // through here.
+        private void SetWindowBounds(int x, int y, int w, int h)
+        {
+            SetWindowPos(Handle, IntPtr.Zero, x, y, w, h, SwpNoZorder | SwpNoActivate);
+        }
         private bool _topmost = true;
         public Form OwnerForm;          // the fullscreen main window, set at OnShown; Form reference (not a cached handle: FormBorderStyle changes recreate the handle)
         private bool _hasSessions;
@@ -591,6 +625,7 @@ namespace RdpTabs
         {
             if (_topmost == on) return;
             _topmost = on;
+            Log.W("bar topmost=" + on + ", fg " + DescribeFg());
             SetWindowPos(Handle, on ? HwndTopmost : HwndNotTopmost, 0, 0, 0, 0,
                 SwpNoSize | SwpNomove | SwpNoActivate);
         }
@@ -626,7 +661,22 @@ namespace RdpTabs
             bool want = _hasSessions && (ours || hotzone);
             if (Visible != want)
             {
-                if (want) Show(); else Hide();
+                if (want)
+                {
+                    Show();
+                    // Show is supposed to be activation-free (ShowWithoutActivation),
+                    // but the measured 2026-12-13 focus trail shows the bar ending up
+                    // foreground right after it appears. Undo any residual steal at
+                    // once — we are the foreground process here, so SetForegroundWindow
+                    // back to the session window is permitted.
+                    if (GetForegroundWindow() == Handle && OwnerForm != null)
+                    {
+                        SetForegroundWindow(OwnerForm.Handle);
+                        Log.W("bar stole foreground on show -> restored to owner");
+                    }
+                    Log.W("bar show, fg " + DescribeFg());
+                }
+                else { Hide(); Log.W("bar hide, fg " + DescribeFg()); }
             }
             if (!Visible) return;
             if (ours) SetTopmost(true); else SinkBelow(GetForegroundWindow());
@@ -911,9 +961,9 @@ namespace RdpTabs
             _plusRect = new Rectangle(x, 5, 24, 22);
             x += 24 + 6;
 
-            Width = Math.Max(x + 3 * 34 + 20, MinWidth);
-            if (_screen != null && Width > _screen.Bounds.Width - 20)
-                Width = _screen.Bounds.Width - 20;
+            int bw = Math.Max(x + 3 * 34 + 20, MinWidth);
+            if (_screen != null && bw > _screen.Bounds.Width - 20) bw = _screen.Bounds.Width - 20;
+            SetWindowBounds(Left, Top, bw, Height);
             _minRect = new Rectangle(Width - 118, 1, 34, 29);
             _restoreRect = new Rectangle(Width - 82, 1, 34, 29);
             _closeRect = new Rectangle(Width - 46, 1, 34, 29);
@@ -929,8 +979,9 @@ namespace RdpTabs
         public void CenterHorizontally(Screen scr)
         {
             _screen = scr;
-            if (Width > scr.Bounds.Width - 20) Width = scr.Bounds.Width - 20;
-            Left = scr.Bounds.X + Math.Max(0, (scr.Bounds.Width - Width) / 2);
+            int w = Width;
+            if (w > scr.Bounds.Width - 20) w = scr.Bounds.Width - 20;
+            SetWindowBounds(scr.Bounds.X + Math.Max(0, (scr.Bounds.Width - w) / 2), Top, w, Height);
             _anchorTop = scr.Bounds.Y;
             UpdateSlide();
             Redraw();
@@ -973,6 +1024,7 @@ namespace RdpTabs
 
         protected override void OnMouseDown(MouseEventArgs e)
         {
+            Log.W("bar mousedown " + e.Button + " at " + e.Location + " zone=" + ZoneAt(e.Location));
             if (e.Button == MouseButtons.Left)
             {
                 foreach (ChipHit c in _chips)
@@ -1055,7 +1107,8 @@ namespace RdpTabs
             int screenW = _screen != null ? _screen.Bounds.Width : 3000;
             int screenX = _screen != null ? _screen.Bounds.X : 0;
             int newLeft = _dragStartLeft + (Cursor.Position.X - _dragStartCursorX);
-            Left = Math.Max(screenX, Math.Min(screenX + screenW - Width, newLeft));
+            newLeft = Math.Max(screenX, Math.Min(screenX + screenW - Width, newLeft));
+            SetWindowBounds(newLeft, Top, Width, Height);
         }
 
         private void SetAutoHide(bool on)
@@ -1089,7 +1142,7 @@ namespace RdpTabs
             }
             if (Top != target)
             {
-                Top = target;
+                SetWindowBounds(Left, target, Width, Height);
                 Redraw();
             }
         }
@@ -1975,6 +2028,32 @@ namespace RdpTabs
                 EnterFullscreen();                    // maximize == go fullscreen (mstsc style)
         }
 
+        [DllImport("user32.dll", CharSet = CharSet.Auto)]
+        private static extern int GetClassName(IntPtr hWnd, System.Text.StringBuilder lpClassName, int nMaxCount);
+
+        // Diagnostic: describe a window (pid + class) for the focus-trail logs.
+        private static string DescribeWindow(IntPtr h)
+        {
+            if (h == IntPtr.Zero) return "null";
+            uint pid;
+            GetWindowThreadProcessId(h, out pid);
+            var sb = new System.Text.StringBuilder(256);
+            GetClassName(h, sb, sb.Capacity);
+            return "pid=" + pid + " class=" + sb + " hwnd=" + h;
+        }
+
+        protected override void OnActivated(EventArgs e)
+        {
+            base.OnActivated(e);
+            Log.W("form OnActivated, fg " + DescribeWindow(GetForegroundWindow()));
+        }
+
+        protected override void OnDeactivate(EventArgs e)
+        {
+            base.OnDeactivate(e);
+            Log.W("form OnDeactivate, fg " + DescribeWindow(GetForegroundWindow()));
+        }
+
         private void EnterFullscreen()
         {
             if (_fullscreen || _fsTransition) return;
@@ -2212,6 +2291,8 @@ namespace RdpTabs
             session.ResizeTimer = new Timer { Interval = 300 };
             session.ResizeTimer.Tick += delegate { session.ResizeTimer.Stop(); UpdateRemoteSize(session); };
             rdp.Resize += delegate { ScheduleRemoteSizeUpdate(session, 300); };
+            rdp.GotFocus += delegate { Log.W("rdp GotFocus '" + server + "'"); };
+            rdp.LostFocus += delegate { Log.W("rdp LostFocus '" + server + "'"); };
 
             // Two-phase: wait for the tab to be truly shown & visible before Connect.
             // RDP ActiveX refuses to connect if it (or its parent page) is not
