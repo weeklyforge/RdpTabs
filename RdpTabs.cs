@@ -643,10 +643,11 @@ namespace RdpTabs
 
     // Fullscreen connection bar modeled 1:1 on the native mstsc bar: a dark
     // rounded strip floating at the top with a pin (auto-hide toggle), a
-    // connection-quality signal meter fed by the control's
-    // OnNetworkStatusChanged event, the active session name centered, and the
-    // minimize / restore / close caption buttons on the right. Our addition:
-    // session tab chips on the LEFT so several sessions stay one click away.
+    // connection-quality signal meter driven by the latency probe (the RDP
+    // OnNetworkStatusChanged qualityLevel stays as the fallback), the active
+    // session name centered, and the minimize / restore / close caption
+    // buttons on the right. Our addition: session tab chips on the LEFT so
+    // several sessions stay one click away.
     // The bar can be dragged horizontally along the top edge.
     // Per-pixel-alpha layered top-level window: the whole bar (translucent
     // rounded background, rim, chips, pin, signal meter, centered title,
@@ -1133,7 +1134,12 @@ namespace RdpTabs
             _signalRect = new Rectangle(38, 10, 22, 12);
             _contentEnd = x;
 
-            _bars = activeQuality < 0 ? 4 : Math.Min(4, Math.Max(0, activeQuality));
+            // signal meter: latency-driven when a probe result exists (fresh
+            // every 3 s), falling back to the RDP qualityLevel when it does
+            // not (probe failed or not yet sampled; unknown quality = 4)
+            int latencyBars = BarsForLatency(activeLatency);
+            _bars = latencyBars >= 0 ? latencyBars
+                : activeQuality < 0 ? 4 : Math.Min(4, Math.Max(0, activeQuality));
             _titleText = activeName ?? "";
             _latencyText = activeLatency == -2 ? " · --"
                 : activeLatency >= 0 ? " · " + (activeLatency == 0 ? "<1ms" : activeLatency + "ms")
@@ -1168,6 +1174,18 @@ namespace RdpTabs
         private static Color DotFor(int state)
         {
             return state == 1 ? DotOn : state == 2 ? DotConnecting : DotOff;
+        }
+
+        // latency -> lit bars (0-4). Sub-20 ms reads as full strength; the
+        // bands roughly track where RDP interactivity degrades.
+        private static int BarsForLatency(int ms)
+        {
+            if (ms < 0) return -1;   // no probe data: caller falls back
+            if (ms < 20) return 4;
+            if (ms < 50) return 3;
+            if (ms < 120) return 2;
+            if (ms < 300) return 1;
+            return 0;
         }
 
         private string ZoneAt(Point p)
