@@ -602,6 +602,45 @@ namespace RdpTabs
         }
     }
 
+    // ICMP round-trip probe behind the connection bar's latency readout. Uses
+    // iphlpapi's IcmpSendEcho (the engine behind ping.exe) — no raw socket, no
+    // admin rights, safe on any worker thread.
+    internal static class LatencyPing
+    {
+        [DllImport("iphlpapi.dll")]
+        private static extern IntPtr IcmpCreateFile();
+        [DllImport("iphlpapi.dll")]
+        private static extern bool IcmpCloseHandle(IntPtr handle);
+        [DllImport("iphlpapi.dll", SetLastError = true)]
+        private static extern uint IcmpSendEcho(IntPtr icmpHandle, uint destination, byte[] requestData, ushort requestSize, IntPtr requestOptions, byte[] replyBuffer, uint replySize, int timeout);
+
+        // One echo. Returns round-trip milliseconds (0 = sub-millisecond) or
+        // -1 on any failure (timeout, ICMP refused, API error). The reply is
+        // parsed by offset, not struct marshalling: ICMP_ECHO_REPLY keeps
+        // Status at +4 and RoundTripTime at +8 on both x86 and x64 — the
+        // pointer-tail fields that shift with the architecture come after.
+        public static int Echo(IPAddress ip)
+        {
+            try
+            {
+                IntPtr h = IcmpCreateFile();
+                if (h == IntPtr.Zero || h == (IntPtr)(-1)) return -1;
+                try
+                {
+                    byte[] req = new byte[8];
+                    byte[] reply = new byte[64];   // >= ICMP_ECHO_REPLY (48 on x64) + payload
+                    uint dest = BitConverter.ToUInt32(ip.GetAddressBytes(), 0);   // network byte order, as IPAddr expects
+                    if (IcmpSendEcho(h, dest, req, (ushort)req.Length, IntPtr.Zero, reply, (uint)reply.Length, 1000) == 0) return -1;
+                    if (BitConverter.ToUInt32(reply, 4) != 0) return -1;   // IP_SUCCESS only
+                    uint rtt = BitConverter.ToUInt32(reply, 8);
+                    return rtt > (uint)int.MaxValue ? int.MaxValue : (int)rtt;
+                }
+                finally { IcmpCloseHandle(h); }
+            }
+            catch { return -1; }
+        }
+    }
+
     // Fullscreen connection bar modeled 1:1 on the native mstsc bar: a dark
     // rounded strip floating at the top with a pin (auto-hide toggle), a
     // connection-quality signal meter fed by the control's
@@ -625,6 +664,7 @@ namespace RdpTabs
             public TabPage Page;   // object identity: duplicate server names are legal
             public int State;      // 0 disconnected, 1 connected, 2 connecting
             public int Quality;    // raw qualityLevel from OnNetworkStatusChanged, -1 = unknown
+            public int LatencyMs = -1;  // ICMP round-trip ms, -1 unknown, -2 probe failed (bar title)
             public bool Active;
         }
 
@@ -1008,14 +1048,22 @@ namespace RdpTabs
             using (var fmt = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center })
                 g.DrawString("+", PlusFont, b, new RectangleF(_plusRect.X, _plusRect.Y, _plusRect.Width, _plusRect.Height), fmt);
 
-            // active session name centered in the leftover space (hidden when crowded)
+            // active session name + ICMP latency centered in the leftover space
+            // (latency part dimmed; both hidden when crowded)
             if (!string.IsNullOrEmpty(_titleText))
             {
-                SizeF ts = g.MeasureString(_titleText, BarTextFont);
+                string full = _titleText + (_latencyText ?? "");
+                SizeF fs = g.MeasureString(full, BarTextFont);
                 int space = _minRect.X - _contentEnd;
-                if (space > ts.Width + 12)
+                if (space > fs.Width + 12)
+                {
+                    float tx = _contentEnd + (space - fs.Width) / 2;
                     using (var b = new SolidBrush(GlyphInk))
-                        g.DrawString(_titleText, BarTextFont, b, _contentEnd + (space - ts.Width) / 2, 7);
+                        g.DrawString(_titleText, BarTextFont, b, tx, 7);
+                    if (_latencyText != null)
+                        using (var b = new SolidBrush(GlyphDim))
+                            g.DrawString(_latencyText, BarTextFont, b, tx + g.MeasureString(_titleText, BarTextFont).Width, 7);
+                }
             }
 
             // caption buttons
@@ -1031,6 +1079,7 @@ namespace RdpTabs
         }
 
         private string _titleText;
+        private string _latencyText;   // " · 23ms" style suffix, null when unknown
 
         private void DrawGlyph(Graphics g, int codepoint, Rectangle r)
         {
@@ -1056,6 +1105,7 @@ namespace RdpTabs
             int x = 62;   // pin + signal meter
             string activeName = null;
             int activeQuality = -1;
+            int activeLatency = -1;
             foreach (ChipInfo c in chips)
             {
                 int w = 20 + TextRenderer.MeasureText(c.Name, BarTextFont).Width;
@@ -1067,7 +1117,7 @@ namespace RdpTabs
                     State = c.State,
                     Active = c.Active
                 });
-                if (c.Active) { activeName = c.Name; activeQuality = c.Quality; }
+                if (c.Active) { activeName = c.Name; activeQuality = c.Quality; activeLatency = c.LatencyMs; }
                 x += w + 4;
             }
             _plusRect = new Rectangle(x, 5, 24, 22);
@@ -1085,6 +1135,9 @@ namespace RdpTabs
 
             _bars = activeQuality < 0 ? 4 : Math.Min(4, Math.Max(0, activeQuality));
             _titleText = activeName ?? "";
+            _latencyText = activeLatency == -2 ? " · --"
+                : activeLatency >= 0 ? " · " + (activeLatency == 0 ? "<1ms" : activeLatency + "ms")
+                : null;
             Redraw();
         }
 
@@ -1277,6 +1330,7 @@ namespace RdpTabs
         private readonly Dictionary<TabPage, Label> _closeMarks = new Dictionary<TabPage, Label>();
         private Label _addTabMark;
         private bool _fullscreen;
+        private readonly Timer _latencyTimer = new Timer { Interval = 3000 };   // ICMP probe for the bar's latency readout
         private bool _fsTransition;
         private Session _fsSession;
         private Rectangle _savedBounds;
@@ -1301,6 +1355,9 @@ namespace RdpTabs
             public int ResizeRetries;
             public int SessionW, SessionH, SessionScale = 100;
             public int Quality = -1;   // last OnNetworkStatusChanged qualityLevel, -1 = unknown
+            public int LatencyMs = -1;     // ICMP round-trip for the bar title: -1 unknown, -2 probe failed
+            public IPAddress LatencyIp;    // server IP resolved once per session for the latency probe
+            public bool LatencyBusy;       // a latency probe is in flight
         }
 
         // Owner-drawn start-page list: one row per machine — avatar chip with a
@@ -1615,6 +1672,9 @@ namespace RdpTabs
             _statusTimer.Tick += delegate { RefreshStatus(); };
             _statusTimer.Start();
 
+            _latencyTimer.Tick += delegate { TickLatency(); };
+            _latencyTimer.Start();
+
             _shortcutTimer = new Timer();
             StartShortcutTimer();
 
@@ -1635,7 +1695,7 @@ namespace RdpTabs
             _bar.NewRequested = delegate { OpenConnect(null, null, null); };
             _bar.MinimizeRequested = delegate { WindowState = FormWindowState.Minimized; };
             _bar.RestoreRequested = delegate { ExitFullscreen(); Activate(); };   // un-maximize == leave fullscreen
-            FormClosed += delegate { _bar.Dispose(); _tray.Dispose(); };
+            FormClosed += delegate { _latencyTimer.Dispose(); _bar.Dispose(); _tray.Dispose(); };
             // Tray icon: resident (always visible) while the app runs.
             // Note: hiding via Hide() removes the taskbar button too; we never
             // toggle ShowInTaskbar at runtime because that recreates the form
@@ -2293,15 +2353,66 @@ namespace RdpTabs
                     Page = kv.Key,
                     State = state,
                     Quality = s.Quality,
+                    LatencyMs = s.LatencyMs,
                     Active = active
                 });
-                sig.Append(kv.Key.Tag).Append(':').Append(state).Append(active ? '*' : ' ').Append('|');
+                sig.Append(kv.Key.Tag).Append(':').Append(state).Append(active ? '*' : ' ').Append(s.LatencyMs).Append('|');
             }
             string text = sig.ToString();
             if (!force && text == _chipSig) return;
             _chipSig = text;
             _bar.SetChips(chips);
             CenterBar();
+        }
+
+        // Connection bar latency readout: ICMP-probe the fullscreen session's
+        // server every 3 s on a worker thread and post the result back. The
+        // RDP event's rtt only arrives when conditions CHANGE (a LAN can sit
+        // silent for minutes), so a periodic plain echo is what keeps the
+        // readout current. Failures show "--"; unknown shows nothing.
+        private void TickLatency()
+        {
+            Session s = _fullscreen ? _fsSession : null;
+            if (s == null || s.Ocx == null) return;
+            if (SafeConnected(s.Ocx) != 1)
+            {
+                if (s.LatencyMs != -1) { s.LatencyMs = -1; RefreshBarChips(false); }
+                return;
+            }
+            if (s.LatencyBusy || string.IsNullOrEmpty(s.Server)) return;
+            s.LatencyBusy = true;
+            System.Threading.ThreadPool.QueueUserWorkItem(delegate(object o)
+            {
+                var sess = (Session)o;
+                IPAddress ip = sess.LatencyIp;
+                if (ip == null) ip = ResolveLatencyIp(sess.Server);
+                int ms = ip == null ? -2 : LatencyPing.Echo(ip);
+                try
+                {
+                    BeginInvoke((MethodInvoker)delegate
+                    {
+                        sess.LatencyBusy = false;
+                        sess.LatencyIp = ip;
+                        sess.LatencyMs = ms;
+                        RefreshBarChips(false);
+                    });
+                }
+                catch (ObjectDisposedException) { }
+                catch (InvalidOperationException) { }
+            }, s);
+        }
+
+        private static IPAddress ResolveLatencyIp(string server)
+        {
+            IPAddress ip;
+            if (IPAddress.TryParse(server, out ip)) return ip;
+            try
+            {
+                foreach (IPAddress a in Dns.GetHostAddresses(server))
+                    if (a.AddressFamily == System.Net.Sockets.AddressFamily.InterNetwork) return a;
+            }
+            catch { }
+            return null;
         }
 
         private bool _dialogOpen;
