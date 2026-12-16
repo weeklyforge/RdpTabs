@@ -2620,6 +2620,10 @@ namespace RdpTabs
             // Win+R stay on the local machine in windowed mode. Mode 1 asks
             // the control to take those combinations and forward them.
             TrySet(delegate { ocx.SecuredSettings.KeyboardHookMode = 1; }, "KeyboardHookMode=1");
+            // The embedded control redirects NO drives by default (AdvancedSettings2
+            // RedirectDrives=False, measured 2026-12-16): \\tsclient on the server
+            // lists nothing. Mirror mstsc with all drives ticked.
+            TrySet(delegate { ocx.AdvancedSettings2.RedirectDrives = true; }, "RedirectDrives");
             if (s.Password.Length > 0)
                 TrySet(delegate { ocx.AdvancedSettings2.ClearTextPassword = s.Password; }, "ClearTextPassword");
 
