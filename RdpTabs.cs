@@ -2592,7 +2592,7 @@ namespace RdpTabs
         // Shared by the first connect (AddSession) and a manual reconnect: the
         // OCX keeps its state after a disconnect and accepts a fresh Connect()
         // on the same instance (what mstsc does when you retry a dropped tab).
-        private static void ConfigureAndConnect(Session s)
+        private void ConfigureAndConnect(Session s)
         {
             dynamic ocx = s.Ocx;
             ocx.Server = s.Server;
@@ -2606,9 +2606,24 @@ namespace RdpTabs
                 SafeGet(delegate { return (object)ocx.AdvancedSettings2.EnableCredSspSupport; }),
                 SafeGet(delegate { return (object)ocx.AdvancedSettings2.AuthenticationLevel; })));
 
-            // Match mstsc defaults: give the control a desktop size.
-            TrySet(delegate { ocx.DesktopWidth = Math.Max(800, s.Rdp.Width); }, "DesktopWidth");
-            TrySet(delegate { ocx.DesktopHeight = Math.Max(600, s.Rdp.Height); }, "DesktopHeight");
+            // Match mstsc defaults: give the control a desktop size. While the
+            // form is fullscreen the session lands on the fullscreen panel right
+            // after Connect() (auto-switch below), so negotiate the desktop at
+            // the monitor's resolution — the hidden tab page's size would
+            // letterbox the pre-connection surface inside the screen-sized
+            // control until the post-login resize (measured 2026-12-16: desk
+            // 1908x1043 on a 1920x1080 monitor = gray border + size jump).
+            // Same lw*scale math UpdateRemoteSize applies at login, so the two
+            // agree and the login resize becomes a no-op.
+            Size desk = s.Rdp.Size;
+            if (_fullscreen)
+            {
+                Rectangle scr = Screen.FromControl(this).Bounds;
+                int scale = (int)Math.Round(DeviceDpi * 100.0 / 96.0);
+                desk = new Size(scr.Width * scale / 100, scr.Height * scale / 100);
+            }
+            TrySet(delegate { ocx.DesktopWidth = Math.Max(800, desk.Width); }, "DesktopWidth");
+            TrySet(delegate { ocx.DesktopHeight = Math.Max(600, desk.Height); }, "DesktopHeight");
             TrySet(delegate { ocx.ColorDepth = 32; }, "ColorDepth");
             TrySet(delegate { ocx.AdvancedSettings2.SmartSizing = true; }, "SmartSizing");
             TrySet(delegate { ocx.AdvancedSettings2.RDPPort = 3389; }, "RDPPort");
