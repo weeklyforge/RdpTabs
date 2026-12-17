@@ -529,6 +529,7 @@ namespace RdpTabsV2
         };
         private Border _pinChip;
         private TextBlock _pinGlyph;
+        private WinForms.Timer _ticker;
 
         [System.Runtime.InteropServices.DllImport("user32.dll")]
         private static extern bool SetWindowPos(IntPtr hWnd, IntPtr a, int x, int y, int cx, int cy, uint flags);
@@ -598,9 +599,10 @@ namespace RdpTabsV2
             Content = root;
 
             // 250ms ticker: topmost per foreground + auto-hide geometry
-            var ticker = new WinForms.Timer { Interval = 250 };
-            ticker.Tick += delegate
+            _ticker = new WinForms.Timer { Interval = 250 };
+            _ticker.Tick += delegate
             {
+                if (_closed) return;   // a WM_TIMER queued before OnClosed's Stop still dispatches once
                 // the main window minimized or hidden takes the bar with it
                 bool mainVisible = MainVisible != null && MainVisible();
                 if (!mainVisible)
@@ -636,7 +638,18 @@ namespace RdpTabsV2
                         SwpNoActivate | SwpNoSize | SwpNoMove | SwpNoZorder);
                 _nativeTop = top;
             };
-            ticker.Start();
+            _ticker.Start();
+        }
+
+        // a closed WPF window can never be shown again — stop the ticker at
+        // close AND flag it: a WM_TIMER already queued before the Stop still
+        // dispatches once, and it must bail instead of Show()ing the corpse
+        private bool _closed;
+        protected override void OnClosed(EventArgs e)
+        {
+            base.OnClosed(e);
+            _closed = true;
+            if (_ticker != null) _ticker.Stop();
         }
 
         private void TogglePin()
@@ -2036,8 +2049,16 @@ namespace RdpTabsV2
         private static void Main()
         {
             WinForms.Application.EnableVisualStyles();
+            var app = new Application();
+            // last-ditch net: a stray tick must not take the whole shell
+            // down — log it and keep running
+            app.DispatcherUnhandledException += delegate(object s2, System.Windows.Threading.DispatcherUnhandledExceptionEventArgs e2)
+            {
+                Log.W("dispatcher unhandled: " + e2.Exception);
+                e2.Handled = true;
+            };
             var w = new MainWindow();
-            new Application().Run(w);
+            app.Run(w);
         }
     }
 }
