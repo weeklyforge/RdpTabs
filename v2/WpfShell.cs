@@ -657,15 +657,17 @@ namespace RdpTabsV2
             return b;
         }
 
-        // physical-pixel monitor rect + the window's DPI transform → DIPs
+        // physical-pixel monitor rect + the window's DPI transform → DIPs,
+        // top-center of the monitor (the v1 resting place)
         public void PlaceAt(SD.Rectangle monitor, double dpiM)
         {
             _monitor = monitor;
             _dpiM = dpiM;
             Width = Math.Min(900, monitor.Width * 60 / 100) / dpiM;
-            Left = monitor.Left / dpiM;
-            Top = monitor.Top / dpiM;
             Height = _pinned ? _fullHeight : _sliverHeight;
+            int barPx = (int)(Width * dpiM);
+            Left = (monitor.Left + (monitor.Width - barPx) / 2) / dpiM;
+            Top = monitor.Top / dpiM;
         }
 
         public void SetChips(List<BarChip> chips)
