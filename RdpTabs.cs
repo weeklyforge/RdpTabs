@@ -602,6 +602,55 @@ namespace RdpTabs
         }
     }
 
+    // App-level settings: one "key=value" per line in settings.txt next to the
+    // exe (same directory discipline as history.txt). A missing file, a bad
+    // line, or an unwritable directory must never break startup or the UI —
+    // every failure falls back to defaults and is logged, not thrown.
+    internal static class SettingsStore
+    {
+        private static readonly string StorePath =
+            System.IO.Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "settings.txt");
+        private static Dictionary<string, string> _map;
+
+        private static Dictionary<string, string> Map()
+        {
+            if (_map != null) return _map;
+            _map = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            try
+            {
+                if (File.Exists(StorePath))
+                {
+                    foreach (string line in File.ReadAllLines(StorePath))
+                    {
+                        int eq = line.IndexOf('=');
+                        if (eq <= 0) continue;
+                        _map[line.Substring(0, eq).Trim()] = line.Substring(eq + 1).Trim();
+                    }
+                }
+            }
+            catch (Exception ex) { Log.W("settings load failed: " + ex.Message); }
+            return _map;
+        }
+
+        public static string Get(string key, string fallback)
+        {
+            string v;
+            return Map().TryGetValue(key, out v) && v.Length > 0 ? v : fallback;
+        }
+
+        public static void Set(string key, string value)
+        {
+            Map()[key] = value;
+            try
+            {
+                using (var w = new StreamWriter(StorePath, false))
+                    foreach (KeyValuePair<string, string> kv in _map)
+                        w.WriteLine(kv.Key + "=" + kv.Value);
+            }
+            catch (Exception ex) { Log.W("settings save failed: " + ex.Message); }
+        }
+    }
+
     // ICMP round-trip probe behind the connection bar's latency readout. Uses
     // iphlpapi's IcmpSendEcho (the engine behind ping.exe) — no raw socket, no
     // admin rights, safe on any worker thread.
@@ -710,6 +759,8 @@ namespace RdpTabs
         private Rectangle _pinRect, _signalRect, _plusRect;
         private Rectangle _minRect, _restoreRect, _closeRect;
         private int _bars = 4;
+        private int _opacityPct = 100;   // global ULW blend factor, percent (bar background right-click)
+        public Action<int> OpacityChanged;   // user picked a preset; the owner persists it
         private int _contentEnd;
         private Screen _screen;
 
@@ -953,6 +1004,18 @@ namespace RdpTabs
         [DllImport("gdi32.dll")]
         private static extern IntPtr SelectObject(IntPtr hdc, IntPtr o);
 
+        // Uniform whole-bar translucency: SourceConstantAlpha in
+        // UpdateLayeredWindow scales every pixel's alpha, so the bar (text
+        // included) fades as one layer. pct 10..100; 100 = today's look.
+        public void SetOpacityPercent(int pct)
+        {
+            if (pct < 10) pct = 10;
+            if (pct > 100) pct = 100;
+            if (_opacityPct == pct) return;
+            _opacityPct = pct;
+            Redraw();
+        }
+
         // renders the whole bar into an ARGB bitmap (premultiplied) and
         // composites it at the window position — smooth corners, translucency
         public void Redraw()
@@ -997,7 +1060,7 @@ namespace RdpTabs
                         var dst = new POINT { X = Left, Y = Top };
                         var size = new SIZE { Width = Width, Height = Height };
                         var src = new POINT { X = 0, Y = 0 };
-                        var blend = new BLENDFUNCTION { BlendOp = 0, SourceConstantAlpha = 255, AlphaFormat = 1 };
+                        var blend = new BLENDFUNCTION { BlendOp = 0, SourceConstantAlpha = (byte)(_opacityPct * 255 / 100), AlphaFormat = 1 };
                         UpdateLayeredWindow(Handle, hdcScreen, ref dst, ref size, memDc, ref src, 0, ref blend, ULW_ALPHA);
                         DeleteObject(dib);
                     }
@@ -1240,6 +1303,18 @@ namespace RdpTabs
                         return;
                     }
                 }
+                // background right-click: whole-bar opacity presets (ULW blend)
+                var om = new ContextMenuStrip();
+                int[] presets = { 100, 85, 70, 55 };
+                foreach (int p in presets)
+                {
+                    int pct = p;   // local copy before capture (house style)
+                    ToolStripMenuItem it = new ToolStripMenuItem(p + "%");
+                    it.Checked = (p == _opacityPct);
+                    it.Click += delegate { SetOpacityPercent(pct); if (OpacityChanged != null) OpacityChanged(pct); };
+                    om.Items.Add(it);
+                }
+                om.Show(this, e.Location);
             }
             base.OnMouseDown(e);
         }
@@ -1713,6 +1788,11 @@ namespace RdpTabs
             _bar.NewRequested = delegate { OpenConnect(null, null, null); };
             _bar.MinimizeRequested = delegate { WindowState = FormWindowState.Minimized; };
             _bar.RestoreRequested = delegate { ExitFullscreen(); Activate(); };   // un-maximize == leave fullscreen
+            // bar opacity: apply the saved preset, persist user changes
+            int savedPct;
+            if (!int.TryParse(SettingsStore.Get("barOpacity", "100"), out savedPct)) savedPct = 100;
+            _bar.SetOpacityPercent(savedPct);
+            _bar.OpacityChanged = delegate(int pct) { SettingsStore.Set("barOpacity", pct.ToString()); };
             FormClosed += delegate { _latencyTimer.Dispose(); _bar.Dispose(); _tray.Dispose(); };
             // Tray icon: resident (always visible) while the app runs.
             // Note: hiding via Hide() removes the taskbar button too; we never
