@@ -353,6 +353,45 @@ namespace RdpTabsV2
         }
     }
 
+    // ICMP round-trip probe behind the bar's latency readout (verbatim port
+    // from v1). Uses iphlpapi's IcmpSendEcho (the engine behind ping.exe) —
+    // no raw socket, no admin rights, safe on any worker thread.
+    internal static class LatencyPing
+    {
+        [System.Runtime.InteropServices.DllImport("iphlpapi.dll")]
+        private static extern IntPtr IcmpCreateFile();
+        [System.Runtime.InteropServices.DllImport("iphlpapi.dll")]
+        private static extern bool IcmpCloseHandle(IntPtr handle);
+        [System.Runtime.InteropServices.DllImport("iphlpapi.dll", SetLastError = true)]
+        private static extern uint IcmpSendEcho(IntPtr icmpHandle, uint destination, byte[] requestData, ushort requestSize, IntPtr requestOptions, byte[] replyBuffer, uint replySize, int timeout);
+
+        // One echo. Returns round-trip milliseconds (0 = sub-millisecond) or
+        // -1 on any failure (timeout, ICMP refused, API error). The reply is
+        // parsed by offset, not struct marshalling: ICMP_ECHO_REPLY keeps
+        // Status at +4 and RoundTripTime at +8 on both x86 and x64 — the
+        // pointer-tail fields that shift with the architecture come after.
+        public static int Echo(System.Net.IPAddress ip)
+        {
+            try
+            {
+                IntPtr h = IcmpCreateFile();
+                if (h == IntPtr.Zero || h == (IntPtr)(-1)) return -1;
+                try
+                {
+                    byte[] req = new byte[8];
+                    byte[] reply = new byte[64];   // >= ICMP_ECHO_REPLY (48 on x64) + payload
+                    uint dest = BitConverter.ToUInt32(ip.GetAddressBytes(), 0);   // network byte order, as IPAddr expects
+                    if (IcmpSendEcho(h, dest, req, (ushort)req.Length, IntPtr.Zero, reply, (uint)reply.Length, 1000) == 0) return -1;
+                    if (BitConverter.ToUInt32(reply, 4) != 0) return -1;   // IP_SUCCESS only
+                    uint rtt = BitConverter.ToUInt32(reply, 8);
+                    return rtt > (uint)int.MaxValue ? int.MaxValue : (int)rtt;
+                }
+                finally { IcmpCloseHandle(h); }
+            }
+            catch { return -1; }
+        }
+    }
+
     // Same hosting trick as v1 (RdpTabs.cs AxRdpClient): an AxHost subclass
     // whose CLSID is resolved from ProgId candidates at first use — no aximp
     // interop assemblies involved.
@@ -426,6 +465,9 @@ namespace RdpTabsV2
         public int SessionW, SessionH, SessionScale = 100;
         public readonly List<KeyValuePair<int, Delegate>> Hooks = new List<KeyValuePair<int, Delegate>>();
         public WinForms.Timer ResizeTimer;
+        public int LatencyMs = -1;     // ICMP round-trip ms, -1 unknown, -2 probe failed
+        public System.Net.IPAddress LatencyIp;    // server IP resolved once per session for the latency probe
+        public bool LatencyBusy;       // a latency probe is in flight
     }
 
     // v2 theme: the v1 UiTheme language translated to WPF brushes — white
@@ -446,6 +488,7 @@ namespace RdpTabsV2
         public string Name;
         public bool Live;
         public bool Active;
+        public int LatencyMs = -1;
     }
 
     // Fullscreen connection bar (M3/M4 restyle): translucent rounded strip —
@@ -613,6 +656,22 @@ namespace RdpTabsV2
             var rowPanel = new StackPanel { Orientation = Orientation.Horizontal };
             rowPanel.Children.Add(dot);
             rowPanel.Children.Add(name);
+            // two-tone latency tail: "12ms" after a probe, "--" on failure,
+            // nothing before the first probe (v1 semantic)
+            if (c.LatencyMs >= 0)
+                rowPanel.Children.Add(new TextBlock
+                {
+                    Text = "  " + (c.LatencyMs == 0 ? "<1" : c.LatencyMs.ToString()) + "ms",
+                    Foreground = InkDim,
+                    VerticalAlignment = VerticalAlignment.Center
+                });
+            else if (c.LatencyMs == -2)
+                rowPanel.Children.Add(new TextBlock
+                {
+                    Text = "  --",
+                    Foreground = InkDim,
+                    VerticalAlignment = VerticalAlignment.Center
+                });
             var b = new Border
             {
                 CornerRadius = new CornerRadius(12),
@@ -1017,6 +1076,7 @@ namespace RdpTabsV2
         private ConnectionBarWindow _bar;
         private WinForms.NotifyIcon _tray;
         private bool _forceExit;
+        private WinForms.Timer _latencyTimer;
         private DateTime _lastEsc = DateTime.MinValue;
         private readonly StackPanel _startPage = new StackPanel { Margin = new Thickness(24) };
         private readonly StackPanel _startRows = new StackPanel();
@@ -1155,6 +1215,11 @@ namespace RdpTabsV2
             trayMenu.Items.Add("Open", null, delegate { ShowFromTray(); });
             trayMenu.Items.Add("Exit", null, delegate { _forceExit = true; Close(); });
             _tray.ContextMenuStrip = trayMenu;
+
+            // 3s ICMP latency probe for the visible session (v1 semantic)
+            _latencyTimer = new WinForms.Timer { Interval = 3000 };
+            _latencyTimer.Tick += delegate { TickLatency(); };
+            _latencyTimer.Start();
         }
 
         private static string Describe(object o)
@@ -1234,6 +1299,93 @@ namespace RdpTabsV2
             foreach (Session s in _sessions)
                 if (string.Equals(s.Server, server, StringComparison.OrdinalIgnoreCase))
                     return s;
+            return null;
+        }
+
+        private Session VisibleSession()
+        {
+            foreach (Session s in _sessions)
+                if (s.Host.Visibility == Visibility.Visible) return s;
+            return null;
+        }
+
+        // two-tone tab title: name bright + latency dim (v1 semantic —
+        // unknown shows nothing, a failed probe shows --)
+        private void UpdateTabText(Session s)
+        {
+            if (s.TabButton == null) return;
+            var panel = new StackPanel { Orientation = Orientation.Horizontal };
+            panel.Children.Add(new TextBlock { Text = s.Server, VerticalAlignment = VerticalAlignment.Center });
+            if (s.LatencyMs >= 0)
+            {
+                panel.Children.Add(new TextBlock
+                {
+                    Text = "  " + (s.LatencyMs == 0 ? "<1" : s.LatencyMs.ToString()) + "ms",
+                    Foreground = Theme.InkDim,
+                    VerticalAlignment = VerticalAlignment.Center,
+                    Margin = new Thickness(7, 0, 0, 0)
+                });
+            }
+            else if (s.LatencyMs == -2)
+            {
+                panel.Children.Add(new TextBlock
+                {
+                    Text = "  --",
+                    Foreground = Theme.InkDim,
+                    VerticalAlignment = VerticalAlignment.Center,
+                    Margin = new Thickness(7, 0, 0, 0)
+                });
+            }
+            s.TabButton.Content = panel;
+        }
+
+        // 3s tick: probe the visible session's server on a worker thread and
+        // marshal the result back to the UI thread (v1 TickLatency semantic)
+        private void TickLatency()
+        {
+            Session s = VisibleSession();
+            if (s == null || s.Ax == null) return;
+            bool connected = false;
+            try { connected = s.LoggedIn && (int)((dynamic)s.Ax.RawOcx).Connected == 1; } catch { }
+            if (!connected)
+            {
+                if (s.LatencyMs != -1) { s.LatencyMs = -1; RefreshBar(); UpdateTabText(s); }
+                return;
+            }
+            if (s.LatencyBusy || string.IsNullOrEmpty(s.Server)) return;
+            s.LatencyBusy = true;
+            System.Threading.ThreadPool.QueueUserWorkItem(delegate(object o)
+            {
+                var sess = (Session)o;
+                System.Net.IPAddress ip = sess.LatencyIp;
+                if (ip == null) ip = ResolveLatencyIp(sess.Server);
+                int ms = ip == null ? -2 : LatencyPing.Echo(ip);
+                try
+                {
+                    Dispatcher.BeginInvoke(new Action(delegate
+                    {
+                        sess.LatencyBusy = false;
+                        sess.LatencyIp = ip;
+                        sess.LatencyMs = ms;
+                        RefreshBar();
+                        UpdateTabText(sess);
+                    }), System.Windows.Threading.DispatcherPriority.Background);
+                }
+                catch (System.ObjectDisposedException) { }
+                catch (InvalidOperationException) { }
+            }, s);
+        }
+
+        private static System.Net.IPAddress ResolveLatencyIp(string server)
+        {
+            System.Net.IPAddress ip;
+            if (System.Net.IPAddress.TryParse(server, out ip)) return ip;
+            try
+            {
+                foreach (System.Net.IPAddress a in System.Net.Dns.GetHostAddresses(server))
+                    if (a.AddressFamily == System.Net.Sockets.AddressFamily.InterNetwork) return a;
+            }
+            catch { }
             return null;
         }
 
@@ -1427,7 +1579,7 @@ namespace RdpTabsV2
             {
                 bool live = false;
                 try { live = s.LoggedIn && (int)((dynamic)s.Ax.RawOcx).Connected == 1; } catch { }
-                chips.Add(new BarChip { Name = s.Server, Live = live, Active = s.Host.Visibility == Visibility.Visible });
+                chips.Add(new BarChip { Name = s.Server, Live = live, Active = s.Host.Visibility == Visibility.Visible, LatencyMs = s.LatencyMs });
             }
             _bar.SetChips(chips);
         }
@@ -1514,12 +1666,12 @@ namespace RdpTabsV2
 
             var btn = new Button
             {
-                Content = name,
                 Padding = new Thickness(10, 2, 10, 2),
                 Margin = new Thickness(2, 0, 2, 0)
             };
             btn.Click += delegate { ShowSession(s); };
             s.TabButton = btn;
+            UpdateTabText(s);
             var closeBtn = new Button
             {
                 Content = "✕",
