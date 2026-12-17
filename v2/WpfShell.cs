@@ -418,6 +418,7 @@ namespace RdpTabsV2
         public AxRdpClient Ax;
         public WindowsFormsHost Host;
         public Button TabButton;
+        public Button TabCloseButton;
         public bool LoggedIn;
         public bool ConnectStarted;
         public string LastError;
@@ -628,6 +629,7 @@ namespace RdpTabsV2
             advChecks.Children.Add(_cbClip);
             advChecks.Children.Add(_cbPrn);
             _advPanel.Children.Add(advChecks);
+            grid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });   // advPanel row (was missing: buttons landed on top of it)
             Grid.SetRow(_advPanel, row); Grid.SetColumn(_advPanel, 1);
             grid.Children.Add(_advPanel);
             row++;
@@ -786,6 +788,14 @@ namespace RdpTabsV2
         private Border _statusBorder;
         private ExitBarForm _exitBar;
         private DateTime _lastEsc = DateTime.MinValue;
+        private readonly StackPanel _startPage = new StackPanel { Margin = new Thickness(24) };
+        private readonly StackPanel _startRows = new StackPanel();
+        private static readonly SD.Color[] AvatarHues =
+        {
+            SD.Color.FromArgb(255, 62, 124, 168),
+            SD.Color.FromArgb(255, 59, 138, 110),
+            SD.Color.FromArgb(255, 124, 107, 174)
+        };
         private int _counter;
         private bool _fullscreen;
         private WindowStyle _prevStyle;
@@ -844,10 +854,27 @@ namespace RdpTabsV2
             DockPanel.SetDock(_statusBorder, Dock.Bottom);
             root.Children.Add(_statusBorder);
 
-            // RDP surface area: all session hosts stacked, one visible
-            root.Children.Add(_surface);
+            // RDP surface area: all session hosts stacked, one visible; the
+            // start page replaces it while no session is open
+            var fill = new Grid();
             _surface.Background = new SolidColorBrush(Color.FromRgb(0x10, 0x10, 0x10));
+            _startPage.Background = Brushes.White;
+            fill.Children.Add(_surface);
+            fill.Children.Add(_startPage);
+            root.Children.Add(fill);
             Content = root;
+
+            _startPage.Children.Add(new TextBlock
+            {
+                Text = "Recent connections",
+                FontSize = 18,
+                FontWeight = FontWeights.SemiBold,
+                Margin = new Thickness(0, 0, 0, 12),
+                Foreground = new SolidColorBrush(Color.FromRgb(0x1b, 0x1b, 0x1b))
+            });
+            _startPage.Children.Add(_startRows);
+            RefreshStartPage();
+            UpdateShellState();
 
             Log.Sink = delegate(string s) { _status.Text = s; };
 
@@ -903,10 +930,11 @@ namespace RdpTabsV2
         }
 
         // v1 OpenConnect semantic: modal dialog, dedupe to the open session,
-        // credman prefill/save, per-server config from the dialog
-        private void OpenConnect()
+        // credman prefill/save, per-server config from the dialog. Presets
+        // arrive from the start page's Edit action.
+        private void OpenConnect(string presetServer = null, string presetUser = null, string presetPassword = null, SessionConfig presetConfig = null)
         {
-            var dlg = new ConnectDialog(null, null, null, null);
+            var dlg = new ConnectDialog(presetServer, presetUser, presetPassword, presetConfig);
             dlg.Owner = this;
             if (dlg.ShowDialog() != true) return;
             if (dlg.Server.Length == 0) return;
@@ -945,6 +973,183 @@ namespace RdpTabsV2
                 if (string.Equals(s.Server, server, StringComparison.OrdinalIgnoreCase))
                     return s;
             return null;
+        }
+
+        // one-click from a start-page row: saved password (DPAPI or credman)
+        // connects straight away; without one, the dialog opens prefilled
+        private void OneClickConnect(HistoryStore.Entry e)
+        {
+            Session open = FindOpenSessionByServer(e.Server);
+            if (open != null) { ShowSession(open); Activate(); return; }
+            CredManStore.Credentials cc = null;
+            string pwd = HistoryStore.Decrypt(e.ProtectedPassword);
+            if (string.IsNullOrEmpty(pwd))
+            {
+                cc = CredManStore.Get(e.Server);
+                if (cc != null) pwd = cc.Password;
+            }
+            if (string.IsNullOrEmpty(pwd))
+            {
+                OpenConnect(e.Server, e.User, null, SessionConfig.Parse(e.Config));
+                return;
+            }
+            string clickUser = !string.IsNullOrEmpty(e.User) ? e.User : (cc != null ? cc.User : "");
+            AddSession(e.Server, clickUser, pwd, "", true, SessionConfig.Parse(e.Config), cc != null);
+        }
+
+        private void CloseSession(Session s)
+        {
+            if (s == null) return;
+            bool live = false;
+            try { live = s.LoggedIn && (int)((dynamic)s.Ax.RawOcx).Connected == 1; } catch { }
+            if (live)
+            {
+                var r = MessageBox.Show(this, "The session \"" + s.Server + "\" is connected.\n\nDisconnect and close it?",
+                    "Confirm close", MessageBoxButton.YesNo, MessageBoxImage.Question);
+                if (r != MessageBoxResult.Yes) return;
+            }
+            // unhook first (v1 semantic: a stray OnDisconnected after close
+            // must not fire into a dead session), then disconnect
+            foreach (KeyValuePair<int, Delegate> h in s.Hooks)
+            {
+                try { System.Runtime.InteropServices.ComEventsHelper.Remove(s.Ax.RawOcx, EventsIid, h.Key, h.Value); } catch { }
+            }
+            s.Hooks.Clear();
+            try { ((dynamic)s.Ax.RawOcx).Disconnect(); } catch { }
+            _surface.Children.Remove(s.Host);
+            _sessions.Remove(s);
+            _tabStrip.Children.Remove(s.TabButton);
+            _tabStrip.Children.Remove(s.TabCloseButton);
+            Log.W("session " + s.Name + " closed");
+            if (_sessions.Count > 0) ShowSession(_sessions[_sessions.Count - 1]);
+            UpdateShellState();
+        }
+
+        // start page rows: one card per history entry — avatar chip with a
+        // hue derived from the server name (v1 language), name/user, time,
+        // hover reveals Edit/Delete
+        private void RefreshStartPage()
+        {
+            _startRows.Children.Clear();
+            foreach (HistoryStore.Entry e in HistoryStore.Load())
+            {
+                var row = new Border
+                {
+                    Padding = new Thickness(10, 8, 10, 8),
+                    Margin = new Thickness(0, 0, 0, 6),
+                    CornerRadius = new CornerRadius(6),
+                    Background = Brushes.White,
+                    Cursor = Cursors.Hand
+                };
+                var g = new Grid();
+                g.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+                g.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+                g.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+                SD.Color hue = AvatarHues[Math.Abs(e.Server.GetHashCode()) % AvatarHues.Length];
+                var avatar = new Grid { Width = 36, Height = 36 };
+                avatar.Children.Add(new System.Windows.Shapes.Ellipse { Fill = new SolidColorBrush(Color.FromRgb(hue.R, hue.G, hue.B)) });
+                avatar.Children.Add(new TextBlock
+                {
+                    Text = e.Server.Length > 0 ? e.Server.Substring(0, 1).ToUpperInvariant() : "?",
+                    Foreground = Brushes.White,
+                    FontWeight = FontWeights.Bold,
+                    HorizontalAlignment = HorizontalAlignment.Center,
+                    VerticalAlignment = VerticalAlignment.Center
+                });
+                Grid.SetColumn(avatar, 0);
+                g.Children.Add(avatar);
+
+                var nameCol = new StackPanel { VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(10, 0, 0, 0) };
+                nameCol.Children.Add(new TextBlock
+                {
+                    Text = e.Server,
+                    FontWeight = FontWeights.SemiBold,
+                    Foreground = new SolidColorBrush(Color.FromRgb(0x1b, 0x1b, 0x1b))
+                });
+                nameCol.Children.Add(new TextBlock
+                {
+                    Text = e.User,
+                    FontSize = 11,
+                    Foreground = Brushes.Gray,
+                    TextTrimming = TextTrimming.CharacterEllipsis
+                });
+                Grid.SetColumn(nameCol, 1);
+                g.Children.Add(nameCol);
+
+                var right = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+                var editLabel = new TextBlock
+                {
+                    Text = "Edit",
+                    Foreground = Accent,
+                    Cursor = Cursors.Hand,
+                    VerticalAlignment = VerticalAlignment.Center,
+                    Margin = new Thickness(0, 0, 12, 0),
+                    Visibility = Visibility.Collapsed
+                };
+                editLabel.MouseLeftButtonDown += delegate
+                { OpenConnect(e.Server, e.User, HistoryStore.Decrypt(e.ProtectedPassword), SessionConfig.Parse(e.Config)); };
+                var deleteLabel = new TextBlock
+                {
+                    Text = "Delete",
+                    Foreground = new SolidColorBrush(Color.FromRgb(0xc4, 0x2b, 0x1c)),
+                    Cursor = Cursors.Hand,
+                    VerticalAlignment = VerticalAlignment.Center,
+                    Visibility = Visibility.Collapsed
+                };
+                deleteLabel.MouseLeftButtonDown += delegate
+                {
+                    if (MessageBox.Show(this, "Delete the history entry for \"" + e.Server + "\"? (saved password included)",
+                        "Confirm delete", MessageBoxButton.YesNo, MessageBoxImage.Question) == MessageBoxResult.Yes)
+                    {
+                        HistoryStore.Remove(e.Server);
+                        RefreshStartPage();
+                    }
+                };
+                right.Children.Add(editLabel);
+                right.Children.Add(deleteLabel);
+                right.Children.Add(new TextBlock
+                {
+                    Text = e.Last.ToString("yyyy-MM-dd HH:mm"),
+                    Foreground = Brushes.Gray,
+                    FontSize = 11,
+                    VerticalAlignment = VerticalAlignment.Center,
+                    Margin = new Thickness(12, 0, 0, 0)
+                });
+                Grid.SetColumn(right, 2);
+                g.Children.Add(right);
+
+                row.Child = g;
+                row.MouseEnter += delegate
+                {
+                    row.Background = new SolidColorBrush(Color.FromRgb(0xe9, 0xf1, 0xfa));
+                    editLabel.Visibility = Visibility.Visible;
+                    deleteLabel.Visibility = Visibility.Visible;
+                };
+                row.MouseLeave += delegate
+                {
+                    row.Background = Brushes.White;
+                    editLabel.Visibility = Visibility.Collapsed;
+                    deleteLabel.Visibility = Visibility.Collapsed;
+                };
+                row.MouseLeftButtonDown += delegate { OneClickConnect(e); };
+                _startRows.Children.Add(row);
+            }
+            if (_startRows.Children.Count == 0)
+                _startRows.Children.Add(new TextBlock
+                {
+                    Text = "No saved connections yet — connect once and it lands here.",
+                    Foreground = Brushes.Gray
+                });
+        }
+
+        private void UpdateShellState()
+        {
+            bool has = _sessions.Count > 0;
+            _surface.Visibility = has ? Visibility.Visible : Visibility.Collapsed;
+            _startPage.Visibility = has ? Visibility.Collapsed : Visibility.Visible;
+            _head.Visibility = has ? Visibility.Visible : Visibility.Collapsed;
+            RefreshStartPage();
         }
 
         private void AddSession(string server, string user, string password, string domain, bool savePassword, SessionConfig cfg, bool clearDpapi)
@@ -992,10 +1197,22 @@ namespace RdpTabsV2
             };
             btn.Click += delegate { ShowSession(s); };
             s.TabButton = btn;
+            var closeBtn = new Button
+            {
+                Content = "✕",
+                Padding = new Thickness(6, 2, 6, 2),
+                Margin = new Thickness(0, 2, 6, 0),
+                Foreground = Brushes.Gray,
+                Background = Brushes.Transparent
+            };
+            closeBtn.Click += delegate { CloseSession(s); };
+            s.TabCloseButton = closeBtn;
             _tabStrip.Children.Add(btn);
+            _tabStrip.Children.Add(closeBtn);
 
             Log.W("session " + name + " created for '" + server + "' config: " + s.Config.Serialize());
             ShowSession(s);
+            UpdateShellState();
 
             s.ResizeTimer = new WinForms.Timer { Interval = 300 };
             s.ResizeTimer.Tick += delegate { s.ResizeTimer.Stop(); UpdateRemoteSize(s); };
