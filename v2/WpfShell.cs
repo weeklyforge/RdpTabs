@@ -460,6 +460,7 @@ namespace RdpTabsV2
         private readonly StackPanel _chipPanel = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
         private Border _pinChip;
         private TextBlock _pinGlyph;
+        private WinForms.Timer _ticker;
 
         [System.Runtime.InteropServices.DllImport("user32.dll")]
         private static extern bool SetWindowPos(IntPtr hWnd, IntPtr a, int x, int y, int cx, int cy, uint flags);
@@ -521,8 +522,8 @@ namespace RdpTabsV2
             Content = root;
 
             // 250ms ticker: topmost per foreground + auto-hide geometry
-            var ticker = new WinForms.Timer { Interval = 250 };
-            ticker.Tick += delegate
+            _ticker = new WinForms.Timer { Interval = 250 };
+            _ticker.Tick += delegate
             {
                 // the main window minimized or hidden takes the bar with it
                 bool mainVisible = MainVisible != null && MainVisible();
@@ -559,7 +560,16 @@ namespace RdpTabsV2
                         SwpNoActivate | SwpNoSize | SwpNoMove | SwpNoZorder);
                 _nativeTop = top;
             };
-            ticker.Start();
+            _ticker.Start();
+        }
+
+        // a closed WPF window can never be shown again — stop the ticker at
+        // close so it never calls Show() on the dead window (fullscreen exit
+        // closes the bar while its timer keeps ticking otherwise)
+        protected override void OnClosed(EventArgs e)
+        {
+            base.OnClosed(e);
+            if (_ticker != null) _ticker.Stop();
         }
 
         private void TogglePin()
