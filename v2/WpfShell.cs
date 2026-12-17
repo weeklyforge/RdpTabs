@@ -537,8 +537,9 @@ namespace RdpTabsV2
         private static readonly IntPtr HwndNotopmost = new IntPtr(-2);
         private const uint SwpNoActivate = 0x10, SwpNoSize = 0x1, SwpNoMove = 0x2, SwpNoZorder = 0x4;
 
-        // native-bar palette: near-black strip, white glyphs, red close hover
-        private static readonly Brush BarBack = new SolidColorBrush(Color.FromArgb(215, 16, 16, 16));
+        // native-bar palette: near-black opaque strip, white glyphs, red
+        // close hover
+        private static readonly Brush BarBack = new SolidColorBrush(Color.FromRgb(16, 16, 16));
         private static readonly Brush PillIdle = new SolidColorBrush(Color.FromArgb(40, 255, 255, 255));
         private static readonly Brush PillHover = new SolidColorBrush(Color.FromArgb(70, 255, 255, 255));
         private static readonly Brush PillActive = new SolidColorBrush(Color.FromArgb(110, 255, 255, 255));
@@ -561,6 +562,7 @@ namespace RdpTabsV2
             AllowsTransparency = true;
             Background = Brushes.Transparent;
             ResizeMode = ResizeMode.NoResize;
+            SizeToContent = SizeToContent.Width;   // bar width follows its content (chips/title), capped by MaxWidth
             ShowActivated = false;   // v1 NOACTIVATE: showing must not steal focus
             ShowInTaskbar = false;
             Focusable = false;
@@ -589,6 +591,7 @@ namespace RdpTabsV2
 
             var root = new Border
             {
+                CornerRadius = new CornerRadius(10),
                 Background = BarBack,
                 Padding = new Thickness(6, 3, 6, 3),
                 Child = barPanel
@@ -597,6 +600,11 @@ namespace RdpTabsV2
             root.MouseEnter += delegate { _mouseOver = true; };
             root.MouseLeave += delegate { _mouseOver = false; };
             Content = root;
+            // keep top-center as the content-sized width changes
+            SizeChanged += delegate
+            {
+                Left = (_monitor.Left + (_monitor.Width - (int)(Width * _dpiM)) / 2) / _dpiM;
+            };
 
             // 250ms ticker: topmost per foreground + auto-hide geometry
             _ticker = new WinForms.Timer { Interval = 250 };
@@ -769,15 +777,14 @@ namespace RdpTabsV2
         }
 
         // physical-pixel monitor rect + the window's DPI transform → DIPs,
-        // top-center of the monitor (the native bar's resting place)
+        // top-center of the monitor (the native bar's resting place). Width
+        // is content-sized (SizeToContent.Width) and capped below screen width.
         public void PlaceAt(SD.Rectangle monitor, double dpiM)
         {
             _monitor = monitor;
             _dpiM = dpiM;
-            Width = Math.Min(900, monitor.Width * 60 / 100) / dpiM;
+            MaxWidth = (monitor.Width - 40) / dpiM;
             Height = _pinned ? _fullHeight : _sliverHeight;
-            int barPx = (int)(Width * dpiM);
-            Left = (monitor.Left + (monitor.Width - barPx) / 2) / dpiM;
             Top = monitor.Top / dpiM;
         }
 
