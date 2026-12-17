@@ -506,6 +506,7 @@ namespace RdpTabsV2
         public Func<bool> MainVisible;
         public Action<string> SwitchRequested;
         public Action<string> CloseSessionRequested;
+        public Action NewSessionRequested;
         private bool _nativeTop;
         private bool _pinned = true;
         private bool _mouseOver;
@@ -553,6 +554,11 @@ namespace RdpTabsV2
             FontSize = 11;
 
             var ctrl = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(10, 0, 0, 0) };
+            // the + chip is the one always-visible affordance: accent blue
+            var plus = MakeChip("+", true, delegate { if (NewSessionRequested != null) NewSessionRequested(); }, null);
+            plus.Background = new SolidColorBrush(Color.FromArgb(220, 15, 108, 189));
+            plus.ToolTip = "New session";
+            ctrl.Children.Add(plus);
             _pinChip = MakeGlyphChip("", "Pin (auto-hide: off)", false, delegate { TogglePin(); });
             _pinGlyph = (TextBlock)_pinChip.Child;
             ctrl.Children.Add(_pinChip);
@@ -634,6 +640,31 @@ namespace RdpTabsV2
             _pinGlyph.Text = _pinned ? "" : "";
             System.Windows.Controls.ToolTipService.SetToolTip(_pinChip,
                 _pinned ? "Pin (auto-hide: off)" : "Auto-hide (brush the top edge to open)");
+        }
+
+        // a rounded text chip (the + affordance): click; hover lightens
+        private Border MakeChip(string text, bool active, Action click, Action rightClick)
+        {
+            var tb = new TextBlock { Text = text, Foreground = new SolidColorBrush(Color.FromArgb(220, 220, 220, 220)) };
+            var b = new Border
+            {
+                CornerRadius = new CornerRadius(10),
+                Background = active ? ChipActive : ChipIdle,
+                Padding = new Thickness(10, 3, 10, 3),
+                Margin = new Thickness(0, 0, 6, 0),
+                Cursor = Cursors.Hand,
+                Child = tb
+            };
+            b.MouseLeftButtonDown += delegate(object s2, MouseButtonEventArgs e2)
+            {
+                if (click != null) { click(); e2.Handled = true; }
+            };
+            if (rightClick != null)
+                b.MouseRightButtonDown += delegate(object s2, MouseButtonEventArgs e2)
+                { rightClick(); e2.Handled = true; };
+            b.MouseEnter += delegate { if (!active) b.Background = ChipHover; };
+            b.MouseLeave += delegate { b.Background = active ? ChipActive : ChipIdle; };
+            return b;
         }
 
         // a session pill: live dot + name; click switches, right-click closes
@@ -1263,6 +1294,7 @@ namespace RdpTabsV2
         {
             var dlg = new ConnectDialog(presetServer, presetUser, presetPassword, presetConfig);
             dlg.Owner = this;
+            dlg.Topmost = true;   // float above the topmost fullscreen window
             if (dlg.ShowDialog() != true) return;
             if (dlg.Server.Length == 0) return;
             Session open = FindOpenSessionByServer(dlg.Server);
@@ -1966,6 +1998,7 @@ namespace RdpTabsV2
                     Session t = FindOpenSessionByServer(srv);
                     if (t != null) CloseSession(t);
                 };
+                _bar.NewSessionRequested = delegate { OpenConnect(); };
                 RefreshBar();
                 _bar.PlaceAt(scr.Bounds, m);
                 _bar.Show();
