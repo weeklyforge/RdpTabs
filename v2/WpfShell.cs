@@ -435,13 +435,13 @@ namespace RdpTabsV2
         public bool Active;
     }
 
-    // Fullscreen connection bar (M3/M4): a translucent rounded strip floating
-    // at the monitor top. WPF gives per-pixel alpha and rounded corners
-    // natively — what v1 needed UpdateLayeredWindow for (knowledge note §七).
-    // Focusable=false + ShowActivated=false reproduce v1's WS_EX_NOACTIVATE:
-    // the bar never steals keyboard focus from the session. Separate topmost
-    // HWND (airspace §九-1); topmost follows the foreground with native
-    // re-asserts (§九-2/3).
+    // Fullscreen connection bar (M3/M4 restyle): translucent rounded strip —
+    // session pills with a live dot on the left, MDL2 glyph controls on the
+    // right. WPF gives per-pixel alpha + rounded corners natively (v1 needed
+    // UpdateLayeredWindow, knowledge note §七). Focusable=false +
+    // ShowActivated=false reproduce v1's WS_EX_NOACTIVATE (no keyboard focus
+    // theft). Separate topmost HWND (airspace §九-1); topmost follows the
+    // foreground with native re-asserts (§九-2/3).
     internal sealed class ConnectionBarWindow : Window
     {
         public Action ExitFullscreenRequested;
@@ -453,13 +453,13 @@ namespace RdpTabsV2
         private bool _nativeTop;
         private bool _pinned = true;
         private bool _mouseOver;
-        private readonly int _fullHeight = 34;
+        private readonly int _fullHeight = 36;
         private readonly int _sliverHeight = 8;
         private SD.Rectangle _monitor = SD.Rectangle.Empty;
         private double _dpiM = 1.0;
         private readonly StackPanel _chipPanel = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
         private Border _pinChip;
-        private TextBlock _pinText;
+        private TextBlock _pinGlyph;
 
         [System.Runtime.InteropServices.DllImport("user32.dll")]
         private static extern bool SetWindowPos(IntPtr hWnd, IntPtr a, int x, int y, int cx, int cy, uint flags);
@@ -467,9 +467,20 @@ namespace RdpTabsV2
         private static readonly IntPtr HwndNotopmost = new IntPtr(-2);
         private const uint SwpNoActivate = 0x10, SwpNoSize = 0x1, SwpNoMove = 0x2, SwpNoZorder = 0x4;
 
-        private static readonly Brush ChipIdle = new SolidColorBrush(Color.FromArgb(160, 34, 34, 34));
-        private static readonly Brush ChipHover = new SolidColorBrush(Color.FromArgb(200, 66, 66, 66));
-        private static readonly Brush ChipActive = new SolidColorBrush(Color.FromArgb(230, 84, 84, 84));
+        // bar palette: dark translucent chrome, one accent-ish live green,
+        // idle pills invisible until hover (v1 bar language)
+        private static readonly Brush BarBack = new SolidColorBrush(Color.FromArgb(185, 20, 20, 20));
+        private static readonly Brush ChipIdle = new SolidColorBrush(Color.FromArgb(0, 255, 255, 255));
+        private static readonly Brush ChipHover = new SolidColorBrush(Color.FromArgb(45, 255, 255, 255));
+        private static readonly Brush ChipActive = new SolidColorBrush(Color.FromArgb(70, 255, 255, 255));
+        private static readonly Brush InkBright = new SolidColorBrush(Color.FromArgb(235, 235, 235, 235));
+        private static readonly Brush InkDim = new SolidColorBrush(Color.FromArgb(170, 200, 200, 200));
+        private static readonly Brush DotLive = new SolidColorBrush(Color.FromRgb(0x7A, 0xC8, 0x5A));
+        private static readonly Brush DotDead = new SolidColorBrush(Color.FromRgb(0x99, 0x99, 0x99));
+        private static readonly Brush GlyphBtnIdle = new SolidColorBrush(Color.FromArgb(0, 255, 255, 255));
+        private static readonly Brush GlyphBtnHover = new SolidColorBrush(Color.FromArgb(40, 255, 255, 255));
+        private static readonly FontFamily BarGlyphFont = new FontFamily("Segoe MDL2 Assets");
+        private static readonly Brush ExitDanger = new SolidColorBrush(Color.FromRgb(0xc4, 0x2b, 0x1c));
 
         public ConnectionBarWindow(SD.Rectangle monitor)
         {
@@ -481,13 +492,16 @@ namespace RdpTabsV2
             ShowActivated = false;   // v1 NOACTIVATE: showing must not steal focus
             ShowInTaskbar = false;
             Focusable = false;
+            FontFamily = new FontFamily("Segoe UI");
+            FontSize = 11;
 
-            var ctrl = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
-            _pinChip = MakeChip("Pin", false, delegate { TogglePin(); }, null);
+            var ctrl = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(10, 0, 0, 0) };
+            _pinChip = MakeGlyphChip("", "Pin (auto-hide: off)", false, delegate { TogglePin(); });
+            _pinGlyph = (TextBlock)_pinChip.Child;
             ctrl.Children.Add(_pinChip);
-            _pinText = (TextBlock)_pinChip.Child;
-            ctrl.Children.Add(MakeChip("—", false, delegate { if (MinimizeRequested != null) MinimizeRequested(); }, null));
-            ctrl.Children.Add(MakeChip("Exit", false, delegate { if (ExitFullscreenRequested != null) ExitFullscreenRequested(); }, null));
+            ctrl.Children.Add(MakeGlyphChip("", "Minimize", false, delegate { if (MinimizeRequested != null) MinimizeRequested(); }));
+            var exitChip = MakeGlyphChip("", "Exit fullscreen", true, delegate { if (ExitFullscreenRequested != null) ExitFullscreenRequested(); });
+            ctrl.Children.Add(exitChip);
 
             var barPanel = new DockPanel { LastChildFill = true };
             DockPanel.SetDock(ctrl, Dock.Right);
@@ -496,9 +510,9 @@ namespace RdpTabsV2
 
             var root = new Border
             {
-                CornerRadius = new CornerRadius(8),
-                Background = new SolidColorBrush(Color.FromArgb(170, 16, 16, 16)),   // v1 alpha 170
-                Padding = new Thickness(12, 4, 12, 4),
+                CornerRadius = new CornerRadius(10),
+                Background = BarBack,
+                Padding = new Thickness(10, 5, 6, 5),
                 Child = barPanel
             };
             root.MouseLeftButtonDown += delegate { try { DragMove(); } catch { } };
@@ -551,31 +565,85 @@ namespace RdpTabsV2
         private void TogglePin()
         {
             _pinned = !_pinned;
-            _pinText.Text = _pinned ? "Pin" : "Auto";
+            _pinGlyph.Text = _pinned ? "" : "";
+            System.Windows.Controls.ToolTipService.SetToolTip(_pinChip,
+                _pinned ? "Pin (auto-hide: off)" : "Auto-hide (brush the top edge to open)");
         }
 
-        // a rounded chip: click + optional right-click; hover lightens it
-        private Border MakeChip(string text, bool active, Action click, Action rightClick)
+        // a session pill: live dot + name; click switches, right-click closes
+        private FrameworkElement MakeSessionChip(BarChip c)
         {
-            var tb = new TextBlock { Text = text };
+            var dot = new System.Windows.Shapes.Ellipse
+            {
+                Width = 7,
+                Height = 7,
+                Fill = c.Live ? DotLive : DotDead,
+                VerticalAlignment = VerticalAlignment.Center,
+                Margin = new Thickness(0, 0, 7, 0)
+            };
+            var name = new TextBlock
+            {
+                Text = c.Name,
+                Foreground = c.Active ? InkBright : InkDim,
+                VerticalAlignment = VerticalAlignment.Center
+            };
+            var rowPanel = new StackPanel { Orientation = Orientation.Horizontal };
+            rowPanel.Children.Add(dot);
+            rowPanel.Children.Add(name);
             var b = new Border
             {
-                CornerRadius = new CornerRadius(10),
-                Background = active ? ChipActive : ChipIdle,
-                Padding = new Thickness(10, 3, 10, 3),
+                CornerRadius = new CornerRadius(12),
+                Background = c.Active ? ChipActive : ChipIdle,
+                Padding = new Thickness(12, 4, 12, 4),
                 Margin = new Thickness(0, 0, 6, 0),
                 Cursor = Cursors.Hand,
-                Child = tb
+                Child = rowPanel
+            };
+            BarChip chip = c;
+            b.MouseLeftButtonDown += delegate(object s2, MouseButtonEventArgs e2)
+            { if (SwitchRequested != null) { SwitchRequested(chip.Name); e2.Handled = true; } };
+            b.MouseRightButtonDown += delegate(object s2, MouseButtonEventArgs e2)
+            { if (CloseSessionRequested != null) { CloseSessionRequested(chip.Name); e2.Handled = true; } };
+            b.MouseEnter += delegate { if (!c.Active) b.Background = ChipHover; };
+            b.MouseLeave += delegate { b.Background = c.Active ? ChipActive : ChipIdle; };
+            return b;
+        }
+
+        // a 28x24 glyph button (Segoe MDL2 Assets), hover lightens; the exit
+        // button hovers red instead — it tears the fullscreen down
+        private Border MakeGlyphChip(string glyph, string tooltip, bool danger, Action click)
+        {
+            var g = new TextBlock
+            {
+                Text = glyph,
+                FontFamily = BarGlyphFont,
+                FontSize = 11,
+                Foreground = InkDim,
+                HorizontalAlignment = HorizontalAlignment.Center,
+                VerticalAlignment = VerticalAlignment.Center
+            };
+            var b = new Border
+            {
+                CornerRadius = new CornerRadius(6),
+                Background = GlyphBtnIdle,
+                Width = 28,
+                Height = 24,
+                Child = g,
+                ToolTip = tooltip,
+                Cursor = Cursors.Hand
             };
             b.MouseLeftButtonDown += delegate(object s2, MouseButtonEventArgs e2)
+            { if (click != null) { click(); e2.Handled = true; } };
+            if (danger)
             {
-                if (click != null) { click(); e2.Handled = true; }
-            };
-            if (rightClick != null)
-                b.MouseRightButtonDown += delegate(object s2, MouseButtonEventArgs e2)
-                { rightClick(); e2.Handled = true; };
-            b.MouseEnter += delegate { if (!active) b.Background = ChipHover; };
-            b.MouseLeave += delegate { b.Background = active ? ChipActive : ChipIdle; };
+                b.MouseEnter += delegate { b.Background = ExitDanger; };
+                b.MouseLeave += delegate { b.Background = GlyphBtnIdle; };
+            }
+            else
+            {
+                b.MouseEnter += delegate { b.Background = GlyphBtnHover; };
+                b.MouseLeave += delegate { b.Background = GlyphBtnIdle; };
+            }
             return b;
         }
 
@@ -594,35 +662,7 @@ namespace RdpTabsV2
         {
             _chipPanel.Children.Clear();
             foreach (BarChip c in chips)
-            {
-                var tb = new TextBlock();
-                tb.Inlines.Add(new System.Windows.Documents.Run(c.Live ? "● " : "○ ")
-                {
-                    Foreground = new SolidColorBrush(c.Live ? Color.FromRgb(0x7A, 0xC8, 0x5A) : Color.FromRgb(0x99, 0x99, 0x99))
-                });
-                tb.Inlines.Add(c.Name);
-                var b = new Border
-                {
-                    CornerRadius = new CornerRadius(10),
-                    Background = c.Active ? ChipActive : ChipIdle,
-                    Padding = new Thickness(10, 3, 10, 3),
-                    Margin = new Thickness(0, 0, 6, 0),
-                    Cursor = Cursors.Hand,
-                    Child = tb
-                };
-                BarChip chip = c;
-                b.MouseLeftButtonDown += delegate(object s2, MouseButtonEventArgs e2)
-                {
-                    if (SwitchRequested != null) { SwitchRequested(chip.Name); e2.Handled = true; }
-                };
-                b.MouseRightButtonDown += delegate(object s2, MouseButtonEventArgs e2)
-                {
-                    if (CloseSessionRequested != null) { CloseSessionRequested(chip.Name); e2.Handled = true; }
-                };
-                b.MouseEnter += delegate { if (!c.Active) b.Background = ChipHover; };
-                b.MouseLeave += delegate { b.Background = c.Active ? ChipActive : ChipIdle; };
-                _chipPanel.Children.Add(b);
-            }
+                _chipPanel.Children.Add(MakeSessionChip(c));
         }
 
         private IntPtr HwndSourceHandle()
