@@ -2631,6 +2631,20 @@ namespace RdpTabs
             // enablecredsspsupport:i:1). Without it an NLA-only server rejects
             // the connection with reason 2825 "requires NLA ... not supported".
             TrySet(delegate { ocx.AdvancedSettings2.EnableCredSspSupport = true; }, "EnableCredSspSupport");
+            // Server certificate policy (decided 2026-12-17): accept silently.
+            // IMsRdpClientAdvancedSettings4.AuthenticationLevel: 0 = no server
+            // authentication, 1 = fail the connection when authentication
+            // fails, 2 = warn and let the user continue or cancel (mstsc's
+            // default). The raw control already defaults to 0 (measured
+            // 2026-12-11); set it explicitly so the choice is documented and
+            // survives future default changes. Level 2 was rejected: mstsc's
+            // "don't ask again" persistence lives in mstsc.exe, not in the
+            // bare control, so a self-signed VM would likely prompt on every
+            // connect — friction a personal tool doesn't want. (Prompt-per-
+            // connect is an untested hypothesis; the silent policy stands on
+            // its own for own machines.)
+            // https://learn.microsoft.com/en-us/windows/win32/termserv/imsrdpclientadvancedsettings4-authenticationlevel
+            TrySet(delegate { ocx.AdvancedSettings2.AuthenticationLevel = 0; }, "AuthenticationLevel=0");
             // Measured 2026-12-11: with the default mode (2) the Win key and
             // Win+R stay on the local machine in windowed mode. Mode 1 asks
             // the control to take those combinations and forward them.
