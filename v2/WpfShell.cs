@@ -532,6 +532,8 @@ namespace RdpTabsV2
         };
         private Border _pinChip;
         private TextBlock _pinGlyph;
+        private WinForms.Timer _ticker;
+        private bool _closed;
 
         [System.Runtime.InteropServices.DllImport("user32.dll")]
         private static extern bool SetWindowPos(IntPtr hWnd, IntPtr a, int x, int y, int cx, int cy, uint flags);
@@ -617,9 +619,10 @@ namespace RdpTabsV2
             };
 
             // 250ms ticker: topmost per foreground + auto-hide geometry
-            var ticker = new WinForms.Timer { Interval = 250 };
-            ticker.Tick += delegate
+            _ticker = new WinForms.Timer { Interval = 250 };
+            _ticker.Tick += delegate
             {
+                if (_closed) return;   // a WM_TIMER queued before OnClosed's Stop still dispatches once
                 // the main window minimized or hidden takes the bar with it
                 bool mainVisible = MainVisible != null && MainVisible();
                 if (!mainVisible)
@@ -655,7 +658,17 @@ namespace RdpTabsV2
                         SwpNoActivate | SwpNoSize | SwpNoMove | SwpNoZorder);
                 _nativeTop = top;
             };
-            ticker.Start();
+            _ticker.Start();
+        }
+
+        // a closed WPF window can never be shown again — stop the ticker at
+        // close AND flag it: a WM_TIMER already queued before the Stop still
+        // dispatches once, and it must bail instead of Show()ing the corpse
+        protected override void OnClosed(EventArgs e)
+        {
+            base.OnClosed(e);
+            _closed = true;
+            if (_ticker != null) _ticker.Stop();
         }
 
         private void TogglePin()
@@ -1618,9 +1631,13 @@ namespace RdpTabsV2
         private void UpdateShellState()
         {
             bool has = _sessions.Count > 0;
-            _surface.Visibility = has ? Visibility.Visible : Visibility.Collapsed;
-            _startPage.Visibility = has ? Visibility.Collapsed : Visibility.Visible;
-            _head.Visibility = has ? Visibility.Visible : Visibility.Collapsed;
+            // fullscreen hides ALL shell chrome — adding a session from the
+            // bar's + must not bring the tab strip back (measured 2026-12-17)
+            _surface.Visibility = has || _fullscreen ? Visibility.Visible : Visibility.Collapsed;
+            _startPage.Visibility = has || _fullscreen ? Visibility.Collapsed : Visibility.Visible;
+            _head.Visibility = has && !_fullscreen ? Visibility.Visible : Visibility.Collapsed;
+            _statusBorder.Visibility = has && !_fullscreen ? Visibility.Visible : Visibility.Collapsed;
+            _tool.Visibility = _fullscreen ? Visibility.Collapsed : Visibility.Visible;
             RefreshStartPage();
             RefreshBar();
         }
@@ -1986,11 +2003,9 @@ namespace RdpTabsV2
                 _prevLeft = Left; _prevTop = Top; _prevWidth = Width; _prevHeight = Height;
                 WindowStyle = WindowStyle.None;
                 ResizeMode = ResizeMode.NoResize;
-                // real fullscreen: hide the shell chrome — the RDP surface is
-                // the whole screen, remote taskbar lands where the remote puts it
-                _tool.Visibility = Visibility.Collapsed;
-                _head.Visibility = Visibility.Collapsed;
-                _statusBorder.Visibility = Visibility.Collapsed;
+                // real fullscreen: hide ALL shell chrome (UpdateShellState
+                // gates it on _fullscreen) — the RDP surface is the screen
+                UpdateShellState();
                 // span the WHOLE monitor, local taskbar included — a maximized
                 // borderless window only covers the work area (§九-4). Native
                 // physical-pixel bounds + TOPMOST in one call, immune to any
@@ -2038,9 +2053,7 @@ namespace RdpTabsV2
                 ResizeMode = _prevResize;
                 Left = _prevLeft; Top = _prevTop; Width = _prevWidth; Height = _prevHeight;
                 Topmost = false;
-                _tool.Visibility = Visibility.Visible;
-                _head.Visibility = Visibility.Visible;
-                _statusBorder.Visibility = Visibility.Visible;
+                UpdateShellState();
                 if (_bar != null) { _bar.Close(); _bar = null; }
                 Log.W("fullscreen OFF");
             }
