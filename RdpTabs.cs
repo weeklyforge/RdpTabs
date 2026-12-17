@@ -240,6 +240,13 @@ namespace RdpTabs
         private Krypton.Toolkit.KryptonCheckBox _savePwd;
         private Krypton.Toolkit.KryptonComboBox _recent;
         private readonly List<HistoryStore.Entry> _recentEntries = new List<HistoryStore.Entry>();
+        private Krypton.Toolkit.KryptonTextBox _port;
+        private Krypton.Toolkit.KryptonComboBox _color;
+        private Krypton.Toolkit.KryptonCheckBox _cbDrives, _cbClip, _cbPrn;
+        private Label _advToggle;
+        private readonly List<Control> _advControls = new List<Control>();
+        private Krypton.Toolkit.KryptonButton _btnConnect, _btnCancel;
+        private Label _divider;
 
         public string Server { get { return _server.Text.Trim(); } }
         public string UserName { get { return _user.Text.Trim(); } }
@@ -247,10 +254,27 @@ namespace RdpTabs
         public string Domain { get { return _domain.Text.Trim(); } }
         public bool SavePassword { get { return _savePwd != null && _savePwd.Checked; } }
 
+        // Advanced section values as chosen; shipped defaults when untouched
+        public SessionConfig Config
+        {
+            get
+            {
+                SessionConfig c = new SessionConfig();
+                int p;
+                if (int.TryParse(_port.Text.Trim(), out p) && p > 0 && p < 65536) c.Port = p;
+                string cs = _color.SelectedItem as string;
+                if (cs == "16" || cs == "24" || cs == "32") c.ColorDepth = int.Parse(cs);
+                c.RedirectDrives = _cbDrives.Checked;
+                c.RedirectClipboard = _cbClip.Checked;
+                c.RedirectPrinters = _cbPrn.Checked;
+                return c;
+            }
+        }
+
         private static readonly Color Ink = Color.FromArgb(31, 31, 31);
         private static readonly Color SecondaryInk = Color.FromArgb(96, 96, 96);
 
-        public ConnectForm(string presetServer, string presetUser, string presetPassword)
+        public ConnectForm(string presetServer, string presetUser, string presetPassword, SessionConfig presetConfig = null)
         {
             Text = "New RDP Connection";
             FormBorderStyle = FormBorderStyle.FixedDialog;
@@ -263,7 +287,7 @@ namespace RdpTabs
             // white form surface — the dialog speaks the start page's visual
             // language: white body, near-black ink, hairline dividers, one accent
             PaletteMode = Krypton.Toolkit.PaletteMode.Microsoft365White;
-            ClientSize = new Size(440, 352);
+            ClientSize = new Size(440, 380);
 
             Controls.Add(new Label
             {
@@ -337,38 +361,85 @@ namespace RdpTabs
             };
             Controls.Add(_savePwd);
 
+            // Advanced section: per-server knobs (port / color depth / local
+            // resource redirects), collapsed by default. The expander sits on
+            // its own row in the accent color so it reads as a control; the
+            // controls go straight on the form (a Panel would paint its own
+            // background over the Krypton surface).
+            _advToggle = new Label
+            {
+                Text = "▸ Advanced",
+                ForeColor = UiTheme.AccentRest,
+                BackColor = Color.Transparent,
+                AutoSize = true,
+                Location = new Point(122, 288),
+                Cursor = Cursors.Hand
+            };
+            _advToggle.Click += delegate { ToggleAdvanced(); };
+            Controls.Add(_advToggle);
+
+            _advControls.Add(new Label { Text = "Port", ForeColor = SecondaryInk, BackColor = Color.Transparent, Location = new Point(20, 328), Size = new Size(92, 18), TextAlign = ContentAlignment.MiddleRight });
+            _port = new Krypton.Toolkit.KryptonTextBox { Location = new Point(122, 322), Size = new Size(64, 26), Text = "3389" };
+            _port.StateNormal.Border.ColorStyle = Krypton.Toolkit.PaletteColorStyle.Solid;
+            _port.StateNormal.Border.Color1 = Color.FromArgb(217, 217, 217);
+            _port.StateActive.Border.ColorStyle = Krypton.Toolkit.PaletteColorStyle.Solid;
+            _port.StateActive.Border.Color1 = UiTheme.AccentRest;
+            _advControls.Add(_port);
+            _advControls.Add(new Label { Text = "Color", ForeColor = SecondaryInk, BackColor = Color.Transparent, Location = new Point(196, 328), Size = new Size(50, 18), TextAlign = ContentAlignment.MiddleRight });
+            _color = new Krypton.Toolkit.KryptonComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Location = new Point(250, 322), Size = new Size(64, 26) };
+            _color.Items.Add("32"); _color.Items.Add("24"); _color.Items.Add("16");
+            _color.SelectedIndex = 0;
+            _advControls.Add(_color);
+            _cbDrives = new Krypton.Toolkit.KryptonCheckBox { Text = "Drives", Location = new Point(122, 356), Checked = true };
+            _cbClip = new Krypton.Toolkit.KryptonCheckBox { Text = "Clipboard", Location = new Point(210, 356), Checked = true };
+            _cbPrn = new Krypton.Toolkit.KryptonCheckBox { Text = "Printers", Location = new Point(322, 356), Checked = false };
+            _advControls.Add(_cbDrives);
+            _advControls.Add(_cbClip);
+            _advControls.Add(_cbPrn);
+            foreach (Control ctl in _advControls) { Controls.Add(ctl); ctl.Visible = false; }
+
+            if (presetConfig != null)
+            {
+                _port.Text = presetConfig.Port.ToString();
+                _color.SelectedItem = presetConfig.ColorDepth.ToString();
+                _cbDrives.Checked = presetConfig.RedirectDrives;
+                _cbClip.Checked = presetConfig.RedirectClipboard;
+                _cbPrn.Checked = presetConfig.RedirectPrinters;
+            }
+
             // wire only after every field FillFromRecent touches exists;
             // wiring it earlier crashes on the ctor-time preselect (NRE)
             if (recentEntries.Count > 0)
                 _recent.SelectedIndexChanged += delegate { FillFromRecent(); };
 
-            var connect = new Krypton.Toolkit.KryptonButton
+            _btnConnect = new Krypton.Toolkit.KryptonButton
             {
                 Text = "Connect",
                 DialogResult = DialogResult.OK,
-                Location = new Point(226, 298),
+                Location = new Point(226, 322),
                 Size = new Size(92, 30),
                 TabIndex = 7
             };
-            UiTheme.AccentState(connect.StateNormal, UiTheme.AccentRest);
-            UiTheme.AccentState(connect.StateTracking, UiTheme.AccentHover);
-            UiTheme.AccentState(connect.StatePressed, UiTheme.AccentDown);
-            UiTheme.AccentState(connect.OverrideDefault, UiTheme.AccentRest);
-            UiTheme.AccentState(connect.OverrideFocus, UiTheme.AccentHover);
-            var cancel = new Krypton.Toolkit.KryptonButton
+            UiTheme.AccentState(_btnConnect.StateNormal, UiTheme.AccentRest);
+            UiTheme.AccentState(_btnConnect.StateTracking, UiTheme.AccentHover);
+            UiTheme.AccentState(_btnConnect.StatePressed, UiTheme.AccentDown);
+            UiTheme.AccentState(_btnConnect.OverrideDefault, UiTheme.AccentRest);
+            UiTheme.AccentState(_btnConnect.OverrideFocus, UiTheme.AccentHover);
+            _btnCancel = new Krypton.Toolkit.KryptonButton
             {
                 Text = "Cancel",
                 DialogResult = DialogResult.Cancel,
-                Location = new Point(326, 298),
+                Location = new Point(326, 322),
                 Size = new Size(92, 30),
                 TabIndex = 8
             };
-            Controls.Add(connect);
-            Controls.Add(cancel);
-            AcceptButton = connect;
-            CancelButton = cancel;
+            Controls.Add(_btnConnect);
+            Controls.Add(_btnCancel);
+            AcceptButton = _btnConnect;
+            CancelButton = _btnCancel;
 
-            Controls.Add(new Label { Location = new Point(20, 290), Size = new Size(398, 1), BackColor = Color.FromArgb(229, 229, 229) });
+            _divider = new Label { Location = new Point(20, 314), Size = new Size(398, 1), BackColor = Color.FromArgb(229, 229, 229) };
+            Controls.Add(_divider);
 
             _dpiKeepSize = Size;   // the authored size; kept on every screen
             Log.W("connect form ctor: size=" + Size.Width + "x" + Size.Height
@@ -390,6 +461,29 @@ namespace RdpTabs
             string pwd = HistoryStore.Decrypt(e.ProtectedPassword);
             _password.Text = pwd ?? "";
             _savePwd.Checked = pwd != null;
+            SessionConfig c = SessionConfig.Parse(e.Config);
+            _port.Text = c.Port.ToString();
+            _color.SelectedItem = c.ColorDepth.ToString();
+            _cbDrives.Checked = c.RedirectDrives;
+            _cbClip.Checked = c.RedirectClipboard;
+            _cbPrn.Checked = c.RedirectPrinters;
+        }
+
+        // collapse/expand the Advanced section: show/hide its controls, shift
+        // the divider and buttons, grow the form. _dpiKeepSize follows so the
+        // per-monitor DPI restore (WndProc) keeps the layout actually shown.
+        private void ToggleAdvanced()
+        {
+            bool open = !_advControls[0].Visible;
+            foreach (Control ctl in _advControls) ctl.Visible = open;
+            _advToggle.Text = open ? "▾ Advanced" : "▸ Advanced";
+            int dy = open ? 98 : -98;
+            _divider.Top += dy;
+            _btnConnect.Top += dy;
+            _btnCancel.Top += dy;
+            ClientSize = new Size(ClientSize.Width, ClientSize.Height + dy);
+            _dpiKeepSize = Size;
+            Log.W("connect form advanced " + (open ? "open" : "closed") + ", size=" + Size.Width + "x" + Size.Height);
         }
 
         // Per-monitor DPI: this dialog is pixel-authored at the 96-DPI baseline
@@ -407,7 +501,7 @@ namespace RdpTabs
         // restore and Krypton's agree instead of fighting; the log-verified
         // capture-at-first-crossing variant poisoned itself with the already
         // shrunk 357x310 (the suggested rect applied before our handler).
-        private readonly Size _dpiKeepSize;
+        private Size _dpiKeepSize;   // non-readonly: ToggleAdvanced re-authors the layout
 
         [StructLayout(LayoutKind.Sequential)]
         private struct DpiRect { public int Left; public int Top; public int Right; public int Bottom; }
@@ -466,10 +560,57 @@ namespace RdpTabs
     // live state dot) sit on the LEFT — several at once — and the caption
     // buttons (minimize / restore / close) sit on the right. Pure mouse UI:
     // it does not touch the keyboard or the control's input grab in any way.
+    // Per-server connection knobs (what ConfigureAndConnect used to hardcode,
+    // minus identity/password which live beside them in history). Serialized
+    // as one semicolon-separated key=value blob — the 5th column of a
+    // history.txt line — so old files need no migration: missing keys fall
+    // back to the shipped defaults below. Resolution is deliberately NOT a
+    // knob: the control negotiates it live from the window/fullscreen state.
+    internal sealed class SessionConfig
+    {
+        public int Port = 3389;
+        public int ColorDepth = 32;
+        public bool RedirectDrives = true;      // OCX default False (measured 2026-12-16); mstsc shares all drives
+        public bool RedirectClipboard = true;   // OCX default True (measured 2026-12-17)
+        public bool RedirectPrinters = false;   // OCX default False (measured 2026-12-17)
+
+        public string Serialize()
+        {
+            return "port=" + Port
+                + ";color=" + ColorDepth
+                + ";drives=" + (RedirectDrives ? 1 : 0)
+                + ";clip=" + (RedirectClipboard ? 1 : 0)
+                + ";prn=" + (RedirectPrinters ? 1 : 0);
+        }
+
+        // lenient: unknown keys ignored, bad values fall back to defaults
+        public static SessionConfig Parse(string blob)
+        {
+            SessionConfig c = new SessionConfig();
+            if (string.IsNullOrEmpty(blob)) return c;
+            foreach (string part in blob.Split(';'))
+            {
+                int eq = part.IndexOf('=');
+                if (eq <= 0) continue;
+                string k = part.Substring(0, eq).Trim();
+                string v = part.Substring(eq + 1).Trim();
+                int n;
+                if (k == "port" && int.TryParse(v, out n) && n > 0 && n < 65536) c.Port = n;
+                else if (k == "color" && (v == "16" || v == "24" || v == "32")) c.ColorDepth = int.Parse(v);
+                else if (k == "drives") c.RedirectDrives = v == "1";
+                else if (k == "clip") c.RedirectClipboard = v == "1";
+                else if (k == "prn") c.RedirectPrinters = v == "1";
+            }
+            return c;
+        }
+    }
+
     // Recent-connection history for the start page. Plain text, one entry per
-    // line: server<TAB>user<TAB>lastTicks[<TAB>protectedPassword]. The optional
-    // 4th field is a DPAPI (CurrentUser) encrypted password in base64 — bound to
-    // this Windows user on this machine, NOT portable. NO plaintext passwords.
+    // line: server<TAB>user<TAB>lastTicks[<TAB>protectedPassword[<TAB>config]].
+    // The optional 4th field is a DPAPI (CurrentUser) encrypted password in
+    // base64 — bound to this Windows user on this machine, NOT portable. The
+    // optional 5th field is a SessionConfig blob ("k=v;k=v"). NO plaintext
+    // passwords.
     internal static class HistoryStore
     {
         public sealed class Entry
@@ -478,6 +619,7 @@ namespace RdpTabs
             public string User;
             public DateTime Last;
             public string ProtectedPassword;   // DPAPI blob, null = not saved
+            public string Config;              // SessionConfig blob, null = defaults
         }
 
         private static readonly string StorePath =
@@ -501,7 +643,8 @@ namespace RdpTabs
                             Server = parts[0],
                             User = parts[1],
                             Last = new DateTime(ticks),
-                            ProtectedPassword = parts.Length > 3 && parts[3].Length > 0 ? parts[3] : null
+                            ProtectedPassword = parts.Length > 3 && parts[3].Length > 0 ? parts[3] : null,
+                            Config = parts.Length > 4 && parts[4].Length > 0 ? parts[4] : null
                         });
                     }
                     list.Sort(delegate(Entry a, Entry b) { return b.Last.CompareTo(a.Last); });
@@ -515,7 +658,7 @@ namespace RdpTabs
         }
 
         // password = null clears a stored password for that entry.
-        public static void Touch(string server, string user, string password)
+        public static void Touch(string server, string user, string password, string config)
         {
             try
             {
@@ -529,7 +672,8 @@ namespace RdpTabs
                     Server = server,
                     User = user ?? "",
                     Last = DateTime.Now,
-                    ProtectedPassword = string.IsNullOrEmpty(password) ? null : Encrypt(password)
+                    ProtectedPassword = string.IsNullOrEmpty(password) ? null : Encrypt(password),
+                    Config = config
                 });
                 if (list.Count > 20) list.RemoveRange(20, list.Count - 20);
                 WriteAll(list);
@@ -545,7 +689,8 @@ namespace RdpTabs
             using (var w = new StreamWriter(StorePath, false))
                 foreach (Entry e in list)
                     w.WriteLine(e.Server + "\t" + e.User + "\t" + e.Last.Ticks
-                        + (e.ProtectedPassword == null ? "" : "\t" + e.ProtectedPassword));
+                        + (e.ProtectedPassword == null ? "" : "\t" + e.ProtectedPassword)
+                        + (e.Config == null ? "" : "\t" + e.Config));
         }
 
         public static bool Remove(string server)
@@ -1445,6 +1590,7 @@ namespace RdpTabs
             public string Domain;
             public string Password;
             public bool SavePassword;
+            public SessionConfig Config;
             public int ResizeRetries;
             public int SessionW, SessionH, SessionScale = 100;
             public int Quality = -1;   // last OnNetworkStatusChanged qualityLevel, -1 = unknown
@@ -2520,7 +2666,7 @@ namespace RdpTabs
             BeginInvoke((MethodInvoker)delegate { OpenConnect(null, null, null); });
         }
 
-        private void OpenConnect(string presetServer, string presetUser, string presetPassword)
+        private void OpenConnect(string presetServer, string presetUser, string presetPassword, SessionConfig presetConfig = null)
         {
             if (_dialogOpen)
             {
@@ -2531,7 +2677,7 @@ namespace RdpTabs
             Log.W("connect dialog opening");
             try
             {
-                using (var dlg = new ConnectForm(presetServer, presetUser, presetPassword))
+                using (var dlg = new ConnectForm(presetServer, presetUser, presetPassword, presetConfig))
                 {
                     DialogResult r = dlg.ShowDialog(this);
                     Log.W("connect dialog closed, result=" + r);
@@ -2545,7 +2691,7 @@ namespace RdpTabs
                         if (SafeConnected(open.Ocx) == 0) ReconnectSession(open);
                         return;
                     }
-                    AddSession(dlg.Server, dlg.UserName, dlg.Password, dlg.Domain, dlg.SavePassword);
+                    AddSession(dlg.Server, dlg.UserName, dlg.Password, dlg.Domain, dlg.SavePassword, dlg.Config);
                 }
             }
             finally
@@ -2554,7 +2700,16 @@ namespace RdpTabs
             }
         }
 
-        private void AddSession(string server, string user, string password, string domain, bool savePassword)
+        // per-server config from history (cmdline auto-connect path)
+        private static SessionConfig LoadConfigFor(string server)
+        {
+            foreach (HistoryStore.Entry e in HistoryStore.Load())
+                if (string.Equals(e.Server, server, StringComparison.OrdinalIgnoreCase))
+                    return SessionConfig.Parse(e.Config);
+            return new SessionConfig();
+        }
+
+        private void AddSession(string server, string user, string password, string domain, bool savePassword, SessionConfig cfg = null)
         {
             AxRdpClient rdp;
             try
@@ -2604,6 +2759,7 @@ namespace RdpTabs
             session.Domain = domain;
             session.Password = password;
             session.SavePassword = savePassword;
+            session.Config = cfg ?? LoadConfigFor(server);
             RefreshBarChips(true);
             RefreshStartPage();
             LayoutTabOverlays();
@@ -2680,11 +2836,13 @@ namespace RdpTabs
             if (s.Domain.Length > 0) ocx.Domain = s.Domain;
 
             // Log the raw defaults before we touch them (evidence for the docs).
-            Log.W(string.Format("defaults '{0}': KeyboardHookMode={1} EnableCredSspSupport={2} AuthenticationLevel={3}",
+            Log.W(string.Format("defaults '{0}': KeyboardHookMode={1} EnableCredSspSupport={2} AuthenticationLevel={3} RedirectClipboard={4} RedirectPrinters={5}",
                 s.Server,
                 SafeGet(delegate { return (object)ocx.SecuredSettings.KeyboardHookMode; }),
                 SafeGet(delegate { return (object)ocx.AdvancedSettings2.EnableCredSspSupport; }),
-                SafeGet(delegate { return (object)ocx.AdvancedSettings2.AuthenticationLevel; })));
+                SafeGet(delegate { return (object)ocx.AdvancedSettings2.AuthenticationLevel; }),
+                SafeGet(delegate { return (object)ocx.AdvancedSettings2.RedirectClipboard; }),
+                SafeGet(delegate { return (object)ocx.AdvancedSettings2.RedirectPrinters; })));
 
             // Match mstsc defaults: give the control a desktop size. While the
             // form is fullscreen the session lands on the fullscreen panel right
@@ -2704,9 +2862,9 @@ namespace RdpTabs
             }
             TrySet(delegate { ocx.DesktopWidth = Math.Max(800, desk.Width); }, "DesktopWidth");
             TrySet(delegate { ocx.DesktopHeight = Math.Max(600, desk.Height); }, "DesktopHeight");
-            TrySet(delegate { ocx.ColorDepth = 32; }, "ColorDepth");
+            TrySet(delegate { ocx.ColorDepth = s.Config.ColorDepth; }, "ColorDepth");
             TrySet(delegate { ocx.AdvancedSettings2.SmartSizing = true; }, "SmartSizing");
-            TrySet(delegate { ocx.AdvancedSettings2.RDPPort = 3389; }, "RDPPort");
+            TrySet(delegate { ocx.AdvancedSettings2.RDPPort = s.Config.Port; }, "RDPPort");
             // The raw control does NOT request NLA unless told to (mstsc sets
             // enablecredsspsupport:i:1). Without it an NLA-only server rejects
             // the connection with reason 2825 "requires NLA ... not supported".
@@ -2729,10 +2887,14 @@ namespace RdpTabs
             // Win+R stay on the local machine in windowed mode. Mode 1 asks
             // the control to take those combinations and forward them.
             TrySet(delegate { ocx.SecuredSettings.KeyboardHookMode = 1; }, "KeyboardHookMode=1");
-            // The embedded control redirects NO drives by default (AdvancedSettings2
-            // RedirectDrives=False, measured 2026-12-16): \\tsclient on the server
-            // lists nothing. Mirror mstsc with all drives ticked.
-            TrySet(delegate { ocx.AdvancedSettings2.RedirectDrives = true; }, "RedirectDrives");
+            // Redirect flags are per-server config (Advanced section of the
+            // connect dialog). Raw OCX defaults, measured 2026-12-17 via COM:
+            // RedirectDrives=False (so \\tsclient lists nothing — the shipped
+            // default here is True, mstsc-style), RedirectClipboard=True,
+            // RedirectPrinters=False.
+            TrySet(delegate { ocx.AdvancedSettings2.RedirectDrives = s.Config.RedirectDrives; }, "RedirectDrives");
+            TrySet(delegate { ocx.AdvancedSettings2.RedirectClipboard = s.Config.RedirectClipboard; }, "RedirectClipboard");
+            TrySet(delegate { ocx.AdvancedSettings2.RedirectPrinters = s.Config.RedirectPrinters; }, "RedirectPrinters");
             if (s.Password.Length > 0)
                 TrySet(delegate { ocx.AdvancedSettings2.ClearTextPassword = s.Password; }, "ClearTextPassword");
 
@@ -2793,7 +2955,7 @@ namespace RdpTabs
             }
             string pwd = HistoryStore.Decrypt(e.ProtectedPassword);
             if (pwd != null)
-                AddSession(e.Server, e.User, pwd, "", true);   // saved password: one-click connect
+                AddSession(e.Server, e.User, pwd, "", true, SessionConfig.Parse(e.Config));   // saved password: one-click connect
             else
                 OpenConnect(e.Server, e.User, null);           // no saved password: ask for it
         }
@@ -2888,7 +3050,7 @@ namespace RdpTabs
         {
             HistoryStore.Entry e = SelectedHistoryEntry();
             if (e == null) return;
-            OpenConnect(e.Server, e.User, HistoryStore.Decrypt(e.ProtectedPassword));
+            OpenConnect(e.Server, e.User, HistoryStore.Decrypt(e.ProtectedPassword), SessionConfig.Parse(e.Config));
         }
 
         private void DeleteSelectedHistory()
@@ -2979,7 +3141,7 @@ namespace RdpTabs
                 plain("OnLoginComplete");
                 s.LastError = null;
                 s.LoggedIn = true;
-                HistoryStore.Touch(s.Server, s.UserName, s.SavePassword ? s.Password : null);   // start-page history
+                HistoryStore.Touch(s.Server, s.UserName, s.SavePassword ? s.Password : null, s.Config.Serialize());   // start-page history
                 // Not right now: measured E_UNEXPECTED when called at this instant.
                 ScheduleRemoteSizeUpdate(s, 1000);
             }));
