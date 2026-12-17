@@ -441,6 +441,17 @@ namespace RdpTabs
             _divider = new Label { Location = new Point(20, 314), Size = new Size(398, 1), BackColor = Color.FromArgb(229, 229, 229) };
             Controls.Add(_divider);
 
+            if (presetPassword == null && presetServer != null && presetServer.Length > 0 && _password.Text.Length == 0)
+            {
+                CredManStore.Credentials cc = CredManStore.Get(presetServer);
+                if (cc != null)
+                {
+                    _password.Text = cc.Password;
+                    if (_user.Text.Trim().Length == 0 && !string.IsNullOrEmpty(cc.User)) _user.Text = cc.User;
+                    _savePwd.Checked = true;
+                }
+            }
+
             _dpiKeepSize = Size;   // the authored size; kept on every screen
             Log.W("connect form ctor: size=" + Size.Width + "x" + Size.Height
                   + " client=" + ClientSize.Width + "x" + ClientSize.Height
@@ -459,6 +470,15 @@ namespace RdpTabs
             _server.Text = e.Server;
             _user.Text = e.User;
             string pwd = HistoryStore.Decrypt(e.ProtectedPassword);
+            if (string.IsNullOrEmpty(pwd))
+            {
+                CredManStore.Credentials cc = CredManStore.Get(e.Server);   // credman first, DPAPI is the fallback
+                if (cc != null)
+                {
+                    pwd = cc.Password;
+                    if (_user.Text.Trim().Length == 0 && !string.IsNullOrEmpty(cc.User)) _user.Text = cc.User;
+                }
+            }
             _password.Text = pwd ?? "";
             _savePwd.Checked = pwd != null;
             SessionConfig c = SessionConfig.Parse(e.Config);
@@ -793,6 +813,103 @@ namespace RdpTabs
                         w.WriteLine(kv.Key + "=" + kv.Value);
             }
             catch (Exception ex) { Log.W("settings save failed: " + ex.Message); }
+        }
+    }
+
+    // Windows Credential Manager under the TERMSRV/<host> names. GENERIC type
+    // only: measured 2026-12-17, CredRead succeeds on the DOMAIN_PASSWORD
+    // entries mstsc writes but returns an empty blob (OS-protected, the
+    // password is unusable) — the readable interop surface is GENERIC, the
+    // same thing `cmdkey /generic:TERMSRV/<host>` creates. Persistence
+    // LOCAL_MACHINE = this Windows user on this machine, the same scope the
+    // DPAPI CurrentUser blobs had; entries show up (and are deletable) in the
+    // Credential Manager control panel.
+    internal static class CredManStore
+    {
+        public sealed class Credentials
+        {
+            public string User;
+            public string Password;
+        }
+
+        [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+        private struct CREDENTIAL
+        {
+            public int Flags;
+            public int Type;
+            public string TargetName;
+            public string Comment;
+            public System.Runtime.InteropServices.ComTypes.FILETIME LastWritten;
+            public int CredentialBlobSize;
+            public IntPtr CredentialBlob;
+            public int Persist;
+            public int AttributeCount;
+            public IntPtr Attributes;
+            public string TargetAlias;
+            public string UserName;
+        }
+
+        private const int CRED_TYPE_GENERIC = 1;
+        private const int CRED_PERSIST_LOCAL_MACHINE = 2;
+
+        [DllImport("advapi32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        private static extern bool CredRead(string target, int type, int flags, out IntPtr credPtr);
+        [DllImport("advapi32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        private static extern bool CredWrite([In] ref CREDENTIAL cred, int flags);
+        [DllImport("advapi32.dll")]
+        private static extern void CredFree(IntPtr cred);
+
+        private static string Target(string server)
+        {
+            return "TERMSRV/" + server;
+        }
+
+        // null when no readable generic credential exists — same as a read
+        // failure; the DPAPI fallback covers both
+        public static Credentials Get(string server)
+        {
+            IntPtr p;
+            if (!CredRead(Target(server), CRED_TYPE_GENERIC, 0, out p)) return null;
+            try
+            {
+                CREDENTIAL c = (CREDENTIAL)Marshal.PtrToStructure(p, typeof(CREDENTIAL));
+                if (c.CredentialBlobSize <= 0 || string.IsNullOrEmpty(c.UserName)) return null;
+                string password = Marshal.PtrToStringUni(c.CredentialBlob, c.CredentialBlobSize / 2);
+                if (string.IsNullOrEmpty(password)) return null;
+                Credentials r = new Credentials();
+                r.User = c.UserName;
+                r.Password = password;
+                return r;
+            }
+            finally { CredFree(p); }
+        }
+
+        // false = the write failed; callers must then NOT clear the DPAPI
+        // fallback column, or the password would be gone from both stores.
+        public static bool Set(string server, string user, string password)
+        {
+            CREDENTIAL c = new CREDENTIAL();
+            IntPtr blob = IntPtr.Zero;
+            try
+            {
+                blob = Marshal.StringToHGlobalUni(password);
+                c.Flags = 0;
+                c.Type = CRED_TYPE_GENERIC;
+                c.TargetName = Target(server);
+                c.UserName = string.IsNullOrEmpty(user) ? null : user;
+                c.CredentialBlobSize = password.Length * 2;   // UTF-16 bytes
+                c.CredentialBlob = blob;
+                c.Persist = CRED_PERSIST_LOCAL_MACHINE;
+                if (CredWrite(ref c, 0)) return true;
+                Log.W("credman write failed '" + Target(server) + "': err=" + Marshal.GetLastWin32Error());
+                return false;
+            }
+            catch (Exception ex)
+            {
+                Log.W("credman write failed '" + Target(server) + "': " + ex.Message);
+                return false;
+            }
+            finally { if (blob != IntPtr.Zero) Marshal.FreeHGlobal(blob); }
         }
     }
 
@@ -1591,6 +1708,7 @@ namespace RdpTabs
             public string Password;
             public bool SavePassword;
             public SessionConfig Config;
+            public bool ClearDpapiOnLogin;   // credential now lives in the Credential Manager: drop the legacy DPAPI column at login
             public int ResizeRetries;
             public int SessionW, SessionH, SessionScale = 100;
             public int Quality = -1;   // last OnNetworkStatusChanged qualityLevel, -1 = unknown
@@ -2691,7 +2809,28 @@ namespace RdpTabs
                         if (SafeConnected(open.Ocx) == 0) ReconnectSession(open);
                         return;
                     }
-                    AddSession(dlg.Server, dlg.UserName, dlg.Password, dlg.Domain, dlg.SavePassword, dlg.Config);
+                    // empty password box: try the Credential Manager (seeds via
+                    // a previous save or cmdkey /generic:TERMSRV/<host>)
+                    CredManStore.Credentials cc = null;
+                    string pwd = dlg.Password;
+                    if (pwd.Length == 0)
+                    {
+                        cc = CredManStore.Get(dlg.Server);
+                        if (cc != null)
+                        {
+                            pwd = cc.Password;
+                            Log.W("password from credential manager for '" + dlg.Server + "'");
+                        }
+                    }
+                    string connectUser = dlg.UserName;
+                    if (connectUser.Length == 0 && cc != null && !string.IsNullOrEmpty(cc.User)) connectUser = cc.User;
+                    // Save checkbox writes the Credential Manager (the DPAPI
+                    // column is retired for this server once credman holds it;
+                    // a failed write keeps the column intact)
+                    bool savedToCredman = false;
+                    if (dlg.SavePassword)
+                        savedToCredman = CredManStore.Set(dlg.Server, dlg.UserName, dlg.Password);
+                    AddSession(dlg.Server, connectUser, pwd, dlg.Domain, dlg.SavePassword, dlg.Config, savedToCredman || cc != null);
                 }
             }
             finally
@@ -2709,7 +2848,7 @@ namespace RdpTabs
             return new SessionConfig();
         }
 
-        private void AddSession(string server, string user, string password, string domain, bool savePassword, SessionConfig cfg = null)
+        private void AddSession(string server, string user, string password, string domain, bool savePassword, SessionConfig cfg = null, bool clearDpapi = false)
         {
             AxRdpClient rdp;
             try
@@ -2760,6 +2899,7 @@ namespace RdpTabs
             session.Password = password;
             session.SavePassword = savePassword;
             session.Config = cfg ?? LoadConfigFor(server);
+            session.ClearDpapiOnLogin = clearDpapi;
             RefreshBarChips(true);
             RefreshStartPage();
             LayoutTabOverlays();
@@ -2953,9 +3093,14 @@ namespace RdpTabs
                 if (SafeConnected(open.Ocx) == 0) ReconnectSession(open);
                 return;
             }
-            string pwd = HistoryStore.Decrypt(e.ProtectedPassword);
+            CredManStore.Credentials saved = CredManStore.Get(e.Server);
+            string pwd = saved != null ? saved.Password : HistoryStore.Decrypt(e.ProtectedPassword);
             if (pwd != null)
-                AddSession(e.Server, e.User, pwd, "", true, SessionConfig.Parse(e.Config));   // saved password: one-click connect
+            {
+                // saved password: one-click connect (Credential Manager first, DPAPI fallback)
+                string clickUser = e.User.Length > 0 ? e.User : (saved != null ? saved.User : "");
+                AddSession(e.Server, clickUser, pwd, "", true, SessionConfig.Parse(e.Config), saved != null);
+            }
             else
                 OpenConnect(e.Server, e.User, null);           // no saved password: ask for it
         }
@@ -3141,7 +3286,9 @@ namespace RdpTabs
                 plain("OnLoginComplete");
                 s.LastError = null;
                 s.LoggedIn = true;
-                HistoryStore.Touch(s.Server, s.UserName, s.SavePassword ? s.Password : null, s.Config.Serialize());   // start-page history
+                HistoryStore.Touch(s.Server, s.UserName,
+                    s.SavePassword && !s.ClearDpapiOnLogin ? s.Password : null,
+                    s.Config.Serialize());   // start-page history; credman-backed servers drop the legacy DPAPI column
                 // Not right now: measured E_UNEXPECTED when called at this instant.
                 ScheduleRemoteSizeUpdate(s, 1000);
             }));
