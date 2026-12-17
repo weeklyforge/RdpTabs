@@ -491,18 +491,20 @@ namespace RdpTabsV2
         public int LatencyMs = -1;
     }
 
-    // Fullscreen connection bar (mstsc-style): a near-opaque dark strip at
-    // the monitor top — session pills left, the active session's name
-    // centered (native-mstsc look), and pin / connection-quality meter /
-    // minimize / exit-fullscreen / close on the right. WPF gives per-pixel
-    // alpha + rounded corners natively; Focusable=false + ShowActivated=false
-    // reproduce v1's WS_EX_NOACTIVATE. Separate topmost HWND (airspace §九-1);
-    // topmost follows the foreground with native re-asserts (§九-2/3).
+    // Fullscreen connection bar (mstsc-style, M4 restyle): a near-opaque
+    // subtly-gradient dark strip at the monitor top — session pills centered
+    // (multi-session switching), pin + connection-quality meter on the left,
+    // + / minimize / exit-fullscreen / close on the right (native button
+    // order, red close hover). WPF gives per-pixel alpha + rounded corners
+    // natively (v1 needed UpdateLayeredWindow, knowledge note §七);
+    // Focusable=false + ShowActivated=false reproduce v1's WS_EX_NOACTIVATE.
+    // Separate topmost HWND (airspace §九-1); topmost follows the foreground
+    // with native re-asserts (§九-2/3).
     internal sealed class ConnectionBarWindow : Window
     {
-        public Action ExitFullscreenRequested;   // □ : back to windowed
+        public Action ExitFullscreenRequested;   // □
         public Action MinimizeRequested;         // —
-        public Action CloseActiveRequested;      // ✕ : close the session on screen
+        public Action CloseActiveRequested;      // ✕
         public Func<bool> MainActive;
         public Func<bool> MainVisible;
         public Action<string> SwitchRequested;   // pill click
@@ -515,21 +517,21 @@ namespace RdpTabsV2
         private readonly int _sliverHeight = 8;
         private SD.Rectangle _monitor = SD.Rectangle.Empty;
         private double _dpiM = 1.0;
-        private readonly StackPanel _chipPanel = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
-        private readonly TextBlock _title = new TextBlock
+        private readonly StackPanel _chipPanel = new StackPanel
         {
+            Orientation = Orientation.Horizontal,
             VerticalAlignment = VerticalAlignment.Center,
-            HorizontalAlignment = HorizontalAlignment.Center,
-            Foreground = new SolidColorBrush(Color.FromArgb(240, 240, 240, 240))
+            HorizontalAlignment = HorizontalAlignment.Center
         };
-        private readonly System.Windows.Controls.Border _meter = new System.Windows.Controls.Border
+        private readonly Grid _meterHost = new Grid
         {
+            Width = 20,
+            Height = 13,
             VerticalAlignment = VerticalAlignment.Center,
             Margin = new Thickness(0, 0, 10, 0)
         };
         private Border _pinChip;
         private TextBlock _pinGlyph;
-        private WinForms.Timer _ticker;
 
         [System.Runtime.InteropServices.DllImport("user32.dll")]
         private static extern bool SetWindowPos(IntPtr hWnd, IntPtr a, int x, int y, int cx, int cy, uint flags);
@@ -537,22 +539,21 @@ namespace RdpTabsV2
         private static readonly IntPtr HwndNotopmost = new IntPtr(-2);
         private const uint SwpNoActivate = 0x10, SwpNoSize = 0x1, SwpNoMove = 0x2, SwpNoZorder = 0x4;
 
-        // native-bar palette: near-black opaque strip, white glyphs, red
-        // close hover
-        private static readonly Brush BarBack = new SolidColorBrush(Color.FromRgb(16, 16, 16));
-        private static readonly Brush PillIdle = new SolidColorBrush(Color.FromArgb(40, 255, 255, 255));
-        private static readonly Brush PillHover = new SolidColorBrush(Color.FromArgb(70, 255, 255, 255));
-        private static readonly Brush PillActive = new SolidColorBrush(Color.FromArgb(110, 255, 255, 255));
+        // mstsc palette: near-black gradient strip, white glyphs, red close
+        private static readonly Brush PillIdle = new SolidColorBrush(Color.FromArgb(16, 255, 255, 255));
+        private static readonly Brush PillHover = new SolidColorBrush(Color.FromArgb(45, 255, 255, 255));
+        private static readonly Brush PillActive = new SolidColorBrush(Color.FromArgb(60, 255, 255, 255));
         private static readonly Brush InkBright = new SolidColorBrush(Color.FromArgb(240, 240, 240, 240));
-        private static readonly Brush InkDim = new SolidColorBrush(Color.FromArgb(160, 200, 200, 200));
+        private static readonly Brush InkDim = new SolidColorBrush(Color.FromArgb(170, 200, 200, 200));
         private static readonly Brush DotLive = new SolidColorBrush(Color.FromRgb(0x7A, 0xC8, 0x5A));
         private static readonly Brush DotDead = new SolidColorBrush(Color.FromRgb(0x99, 0x99, 0x99));
-        private static readonly Brush GlyphIdle = new SolidColorBrush(Color.FromArgb(200, 230, 230, 230));
+        private static readonly Brush GlyphIdle = new SolidColorBrush(Color.FromArgb(210, 230, 230, 230));
         private static readonly Brush GlyphPillIdle = new SolidColorBrush(Color.FromArgb(0, 255, 255, 255));
-        private static readonly Brush GlyphPillHover = new SolidColorBrush(Color.FromArgb(60, 255, 255, 255));
+        private static readonly Brush GlyphPillHover = new SolidColorBrush(Color.FromArgb(45, 255, 255, 255));
         private static readonly Brush CloseHover = new SolidColorBrush(Color.FromRgb(0xe8, 0x11, 0x23));
         private static readonly Brush MeterLit = new SolidColorBrush(Color.FromRgb(0xf0, 0xf0, 0xf0));
         private static readonly Brush MeterDim = new SolidColorBrush(Color.FromArgb(70, 255, 255, 255));
+        private static readonly Brush AccentChip = new SolidColorBrush(Color.FromArgb(220, 15, 108, 189));
         private static readonly FontFamily BarGlyphFont = new FontFamily("Segoe MDL2 Assets");
 
         public ConnectionBarWindow(SD.Rectangle monitor)
@@ -562,7 +563,6 @@ namespace RdpTabsV2
             AllowsTransparency = true;
             Background = Brushes.Transparent;
             ResizeMode = ResizeMode.NoResize;
-            SizeToContent = SizeToContent.Width;   // bar width follows its content (chips/title), capped by MaxWidth
             ShowActivated = false;   // v1 NOACTIVATE: showing must not steal focus
             ShowInTaskbar = false;
             Focusable = false;
@@ -573,9 +573,11 @@ namespace RdpTabsV2
             _pinChip = MakeGlyphPill("", "Pin (auto-hide: off)", false, delegate { TogglePin(); });
             _pinGlyph = (TextBlock)_pinChip.Child;
             left.Children.Add(_pinChip);
-            left.Children.Add(_meter);
+            UpdateMeter(-1);
+            left.Children.Add(_meterHost);
 
             var right = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 0, 4, 0) };
+            right.Children.Add(MakeGlyphPill("+", "New session", false, delegate { if (NewSessionRequested != null) NewSessionRequested(); }));
             right.Children.Add(MakeGlyphPill("", "Minimize", false, delegate { if (MinimizeRequested != null) MinimizeRequested(); }));
             right.Children.Add(MakeGlyphPill("", "Exit fullscreen", false, delegate { if (ExitFullscreenRequested != null) ExitFullscreenRequested(); }));
             right.Children.Add(MakeGlyphPill("", "Close the session on screen", true, delegate { if (CloseActiveRequested != null) CloseActiveRequested(); }));
@@ -585,14 +587,22 @@ namespace RdpTabsV2
             barPanel.Children.Add(left);
             DockPanel.SetDock(right, Dock.Right);
             barPanel.Children.Add(right);
-            var titleHost = new Grid { VerticalAlignment = VerticalAlignment.Center, HorizontalAlignment = HorizontalAlignment.Center };
-            titleHost.Children.Add(_title);
-            barPanel.Children.Add(titleHost);
+            // session pills ride the center of the fill area
+            var chipHost = new Grid { VerticalAlignment = VerticalAlignment.Center, HorizontalAlignment = HorizontalAlignment.Center };
+            chipHost.Children.Add(_chipPanel);
+            barPanel.Children.Add(chipHost);
 
+            // depth: subtle top-lit vertical gradient over near-black, hairline rim
+            var grad = new LinearGradientBrush { StartPoint = new Point(0, 0), EndPoint = new Point(0, 1) };
+            grad.GradientStops.Add(new GradientStop(Color.FromRgb(0x33, 0x33, 0x33), 0.0));
+            grad.GradientStops.Add(new GradientStop(Color.FromRgb(0x1b, 0x1b, 0x1b), 0.45));
+            grad.GradientStops.Add(new GradientStop(Color.FromRgb(0x0d, 0x0d, 0x0d), 1.0));
             var root = new Border
             {
-                CornerRadius = new CornerRadius(10),
-                Background = BarBack,
+                CornerRadius = new CornerRadius(6),
+                Background = grad,
+                BorderBrush = new SolidColorBrush(Color.FromArgb(30, 255, 255, 255)),
+                BorderThickness = new Thickness(1),
                 Padding = new Thickness(6, 3, 6, 3),
                 Child = barPanel
             };
@@ -600,17 +610,16 @@ namespace RdpTabsV2
             root.MouseEnter += delegate { _mouseOver = true; };
             root.MouseLeave += delegate { _mouseOver = false; };
             Content = root;
-            // keep top-center as the content-sized width changes
+            // keep top-center as the width changes (sliver toggles etc.)
             SizeChanged += delegate
             {
                 Left = (_monitor.Left + (_monitor.Width - (int)(Width * _dpiM)) / 2) / _dpiM;
             };
 
             // 250ms ticker: topmost per foreground + auto-hide geometry
-            _ticker = new WinForms.Timer { Interval = 250 };
-            _ticker.Tick += delegate
+            var ticker = new WinForms.Timer { Interval = 250 };
+            ticker.Tick += delegate
             {
-                if (_closed) return;   // a WM_TIMER queued before OnClosed's Stop still dispatches once
                 // the main window minimized or hidden takes the bar with it
                 bool mainVisible = MainVisible != null && MainVisible();
                 if (!mainVisible)
@@ -646,18 +655,7 @@ namespace RdpTabsV2
                         SwpNoActivate | SwpNoSize | SwpNoMove | SwpNoZorder);
                 _nativeTop = top;
             };
-            _ticker.Start();
-        }
-
-        // a closed WPF window can never be shown again — stop the ticker at
-        // close AND flag it: a WM_TIMER already queued before the Stop still
-        // dispatches once, and it must bail instead of Show()ing the corpse
-        private bool _closed;
-        protected override void OnClosed(EventArgs e)
-        {
-            base.OnClosed(e);
-            _closed = true;
-            if (_ticker != null) _ticker.Stop();
+            ticker.Start();
         }
 
         private void TogglePin()
@@ -668,25 +666,25 @@ namespace RdpTabsV2
                 _pinned ? "Pin (auto-hide: off)" : "Auto-hide (brush the top edge to open)");
         }
 
-        // a glyph pill (pin / meter-position buttons): hover lightens; the
-        // close pill hovers native-mstsc red
+        // a glyph pill (pin / + / — / □ / ✕): hover lightens; the close pill
+        // hovers native-mstsc red
         private Border MakeGlyphPill(string glyph, string tooltip, bool danger, Action click)
         {
             var g = new TextBlock
             {
                 Text = glyph,
-                FontFamily = BarGlyphFont,
-                FontSize = 11,
+                FontFamily = glyph == "+" ? new FontFamily("Segoe UI") : BarGlyphFont,
+                FontSize = 12,
                 Foreground = GlyphIdle,
                 HorizontalAlignment = HorizontalAlignment.Center,
                 VerticalAlignment = VerticalAlignment.Center
             };
             var b = new Border
             {
-                CornerRadius = new CornerRadius(4),
+                CornerRadius = new CornerRadius(5),
                 Background = GlyphPillIdle,
-                Width = 28,
-                Height = 24,
+                Width = 30,
+                Height = 26,
                 Child = g,
                 ToolTip = tooltip,
                 Cursor = Cursors.Hand
@@ -758,7 +756,7 @@ namespace RdpTabsV2
             else if (latencyMs < 120) lit = 2;
             else if (latencyMs < 300) lit = 1;
             else lit = 0;
-            var g = new Grid { Width = 20, Height = 13, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 0, 10, 0) };
+            var g = new Grid { Width = 20, Height = 13, VerticalAlignment = VerticalAlignment.Center };
             for (int i = 0; i < 4; i++)
             {
                 var bar = new System.Windows.Shapes.Rectangle
@@ -776,32 +774,33 @@ namespace RdpTabsV2
             return g;
         }
 
+        private void UpdateMeter(int latencyMs)
+        {
+            _meterHost.Children.Clear();
+            _meterHost.Children.Add(MakeMeter(latencyMs));
+        }
+
         // physical-pixel monitor rect + the window's DPI transform → DIPs,
-        // top-center of the monitor (the native bar's resting place). Width
-        // is content-sized (SizeToContent.Width) and capped below screen width.
+        // a fixed wide strip centered on the monitor top (the native bar's
+        // resting place — width does not chase content)
         public void PlaceAt(SD.Rectangle monitor, double dpiM)
         {
             _monitor = monitor;
             _dpiM = dpiM;
-            MaxWidth = (monitor.Width - 40) / dpiM;
+            Width = Math.Min(900, monitor.Width * 50 / 100) / dpiM;
             Height = _pinned ? _fullHeight : _sliverHeight;
+            int barPx = (int)(Width * dpiM);
+            Left = (monitor.Left + (monitor.Width - barPx) / 2) / dpiM;
             Top = monitor.Top / dpiM;
         }
 
-        // rebuild pills + centered title + meter from the live session list
-        public void SetState(List<BarChip> chips, string activeName, int activeLatencyMs)
+        // rebuild pills + meter from the live session list
+        public void SetState(List<BarChip> chips, int activeLatencyMs)
         {
             _chipPanel.Children.Clear();
             foreach (BarChip c in chips)
                 _chipPanel.Children.Add(MakeSessionPill(c));
-            if (string.IsNullOrEmpty(activeName))
-            {
-                _title.Text = "";
-                _meter.Child = null;
-                return;
-            }
-            _title.Text = activeName;
-            _meter.Child = MakeMeter(activeLatencyMs);
+            UpdateMeter(activeLatencyMs);
         }
 
         private IntPtr HwndSourceHandle()
@@ -1626,23 +1625,21 @@ namespace RdpTabsV2
             RefreshBar();
         }
 
-        // rebuild the fullscreen bar's pills, centered title and quality
-        // meter from the live session list
+        // rebuild pills + meter from the live session list
         private void RefreshBar()
         {
             if (_bar == null) return;
             var chips = new List<BarChip>();
-            string activeName = null;
             int activeLat = -1;
             foreach (Session s in _sessions)
             {
                 bool live = false;
                 try { live = s.LoggedIn && (int)((dynamic)s.Ax.RawOcx).Connected == 1; } catch { }
-                bool active = s.Host.Visibility == Visibility.Visible;
-                if (active) { activeName = s.Server; activeLat = s.LatencyMs; }
-                chips.Add(new BarChip { Name = s.Server, Live = live, Active = active, LatencyMs = s.LatencyMs });
+                chips.Add(new BarChip { Name = s.Server, Live = live, Active = s.Host.Visibility == Visibility.Visible, LatencyMs = s.LatencyMs });
             }
-            _bar.SetState(chips, activeName, activeLat);
+            Session vis = VisibleSession();
+            activeLat = vis != null ? vis.LatencyMs : -1;
+            _bar.SetState(chips, activeLat);
         }
 
         private void ShowFromTray()
