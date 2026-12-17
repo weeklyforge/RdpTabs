@@ -1,10 +1,11 @@
-// RdpTabs v2 shell (M1 skeleton): WPF chrome + WindowsFormsHost hosting the
-// RDP ActiveX. Evolved from the verified spike (#430, card 2026-12-17-03) —
-// the hybrid-architecture pitfall list lives in the knowledge note §九.
-// M1 scope: main window + session tabs + hosting + focus. The full pipeline
-// (ConfigureAndConnect/HistoryStore/SettingsStore/CredManStore/SessionConfig)
-// ports over from RdpTabs.cs next; the toolbar connect form below is a
-// placeholder until M2 replaces it with the real dialog.
+// RdpTabs v2 shell (M1): WPF chrome + WindowsFormsHost hosting the RDP
+// ActiveX. Evolved from the verified spike (#430, card 2026-12-17-03) — the
+// hybrid-architecture pitfall list lives in the knowledge note §九.
+// M1 scope: main window + session tabs + hosting + focus, with the full
+// pipeline ported from v1's RdpTabs.cs (ConfigureAndConnect / event hooks /
+// UpdateRemoteSize / HistoryStore / SettingsStore / CredManStore /
+// SessionConfig). The toolbar connect row is a placeholder until M2
+// replaces it with the real dialog.
 using System;
 using System.Collections.Generic;
 using System.Windows;
@@ -22,7 +23,7 @@ namespace RdpTabsV2
         private static readonly object Gate = new object();
         public static Action<string> Sink;   // status bar updater (UI thread)
         private static readonly string Path =
-            System.IO.Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "spike.log");
+            System.IO.Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "v2.log");
 
         public static void W(string s)
         {
@@ -33,10 +34,97 @@ namespace RdpTabsV2
         }
     }
 
-    // Read-only slice of the product's history store: the spike never writes
-    // history, it just lets you pick a known server like the real app does.
-    // Reads the PRODUCT's bin\history.txt so your saved entries (DPAPI
-    // passwords included — same Windows user) show up here.
+    // Per-server connection knobs (verbatim port from v1 RdpTabs.cs).
+    internal sealed class SessionConfig
+    {
+        public int Port = 3389;
+        public int ColorDepth = 32;
+        public bool RedirectDrives = true;      // OCX default False (measured 2026-12-16); mstsc shares all drives
+        public bool RedirectClipboard = true;   // OCX default True (measured 2026-12-17)
+        public bool RedirectPrinters = false;   // OCX default False (measured 2026-12-17)
+
+        public string Serialize()
+        {
+            return "port=" + Port
+                + ";color=" + ColorDepth
+                + ";drives=" + (RedirectDrives ? 1 : 0)
+                + ";clip=" + (RedirectClipboard ? 1 : 0)
+                + ";prn=" + (RedirectPrinters ? 1 : 0);
+        }
+
+        // lenient: unknown keys ignored, bad values fall back to defaults
+        public static SessionConfig Parse(string blob)
+        {
+            SessionConfig c = new SessionConfig();
+            if (string.IsNullOrEmpty(blob)) return c;
+            foreach (string part in blob.Split(';'))
+            {
+                int eq = part.IndexOf('=');
+                if (eq <= 0) continue;
+                string k = part.Substring(0, eq).Trim();
+                string v = part.Substring(eq + 1).Trim();
+                int n;
+                if (k == "port" && int.TryParse(v, out n) && n > 0 && n < 65536) c.Port = n;
+                else if (k == "color" && (v == "16" || v == "24" || v == "32")) c.ColorDepth = int.Parse(v);
+                else if (k == "drives") c.RedirectDrives = v == "1";
+                else if (k == "clip") c.RedirectClipboard = v == "1";
+                else if (k == "prn") c.RedirectPrinters = v == "1";
+            }
+            return c;
+        }
+    }
+
+    // App-level settings (verbatim port from v1): one "key=value" per line in
+    // settings.txt next to the exe. Failures fall back to defaults, never fatal.
+    internal static class SettingsStore
+    {
+        private static readonly string StorePath =
+            System.IO.Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "settings.txt");
+        private static Dictionary<string, string> _map;
+
+        private static Dictionary<string, string> Map()
+        {
+            if (_map != null) return _map;
+            _map = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            try
+            {
+                if (System.IO.File.Exists(StorePath))
+                {
+                    foreach (string line in System.IO.File.ReadAllLines(StorePath))
+                    {
+                        int eq = line.IndexOf('=');
+                        if (eq <= 0) continue;
+                        _map[line.Substring(0, eq).Trim()] = line.Substring(eq + 1).Trim();
+                    }
+                }
+            }
+            catch (Exception ex) { Log.W("settings load failed: " + ex.Message); }
+            return _map;
+        }
+
+        public static string Get(string key, string fallback)
+        {
+            string v;
+            return Map().TryGetValue(key, out v) && v.Length > 0 ? v : fallback;
+        }
+
+        public static void Set(string key, string value)
+        {
+            Map()[key] = value;
+            try
+            {
+                using (var w = new System.IO.StreamWriter(StorePath, false))
+                    foreach (KeyValuePair<string, string> kv in _map)
+                        w.WriteLine(kv.Key + "=" + kv.Value);
+            }
+            catch (Exception ex) { Log.W("settings save failed: " + ex.Message); }
+        }
+    }
+
+    // Recent-connection history (verbatim port from v1, Config column
+    // included): server<TAB>user<TAB>lastTicks[<TAB>protectedPassword
+    // [<TAB>config]]. DPAPI blobs are bound to this Windows user on this
+    // machine; NO plaintext passwords.
     internal static class HistoryStore
     {
         public sealed class Entry
@@ -44,11 +132,12 @@ namespace RdpTabsV2
             public string Server;
             public string User;
             public DateTime Last;
-            public string ProtectedPassword;
+            public string ProtectedPassword;   // DPAPI blob, null = not saved
+            public string Config;              // SessionConfig blob, null = defaults
         }
 
         private static readonly string StorePath =
-            System.IO.Path.Combine(@"D:\Development\MyWorkspace\RdpTabs\bin", "history.txt");
+            System.IO.Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "history.txt");
 
         public static List<Entry> Load()
         {
@@ -68,32 +157,205 @@ namespace RdpTabsV2
                             Server = parts[0],
                             User = parts[1],
                             Last = new DateTime(ticks),
-                            ProtectedPassword = parts.Length > 3 && parts[3].Length > 0 ? parts[3] : null
+                            ProtectedPassword = parts.Length > 3 && parts[3].Length > 0 ? parts[3] : null,
+                            Config = parts.Length > 4 && parts[4].Length > 0 ? parts[4] : null
                         });
                     }
                     list.Sort(delegate(Entry a, Entry b) { return b.Last.CompareTo(a.Last); });
                 }
             }
-            catch (Exception ex) { Log.W("history load failed: " + ex.Message); }
+            catch (Exception ex)
+            {
+                Log.W("history load failed: " + ex.Message);
+            }
             return list;
         }
 
+        // password = null clears a stored password for that entry.
+        public static void Touch(string server, string user, string password, string config)
+        {
+            try
+            {
+                var list = Load();
+                list.RemoveAll(delegate(Entry e)
+                {
+                    return string.Equals(e.Server, server, StringComparison.OrdinalIgnoreCase);
+                });
+                list.Insert(0, new Entry
+                {
+                    Server = server,
+                    User = user ?? "",
+                    Last = DateTime.Now,
+                    ProtectedPassword = string.IsNullOrEmpty(password) ? null : Encrypt(password),
+                    Config = config
+                });
+                if (list.Count > 20) list.RemoveRange(20, list.Count - 20);
+                WriteAll(list);
+            }
+            catch (Exception ex)
+            {
+                Log.W("history save failed: " + ex.Message);
+            }
+        }
+
+        private static void WriteAll(List<Entry> list)
+        {
+            using (var w = new System.IO.StreamWriter(StorePath, false))
+                foreach (Entry e in list)
+                    w.WriteLine(e.Server + "\t" + e.User + "\t" + e.Last.Ticks
+                        + (e.ProtectedPassword == null ? "" : "\t" + e.ProtectedPassword)
+                        + (e.Config == null ? "" : "\t" + e.Config));
+        }
+
+        public static bool Remove(string server)
+        {
+            try
+            {
+                var list = Load();
+                int removed = list.RemoveAll(delegate(Entry e)
+                {
+                    return string.Equals(e.Server, server, StringComparison.OrdinalIgnoreCase);
+                });
+                if (removed > 0) WriteAll(list);
+                return removed > 0;
+            }
+            catch (Exception ex)
+            {
+                Log.W("history remove failed: " + ex.Message);
+                return false;
+            }
+        }
+
+        public static void Clear()
+        {
+            try { WriteAll(new List<Entry>()); }
+            catch (Exception ex)
+            {
+                Log.W("history clear failed: " + ex.Message);
+            }
+        }
+
+        // DPAPI CurrentUser: decryptable only by the same Windows user on the
+        // same machine. Returns null when nothing is stored or decryption fails.
         public static string Decrypt(string protectedBase64)
         {
             if (string.IsNullOrEmpty(protectedBase64)) return null;
             try
             {
                 return System.Text.Encoding.UTF8.GetString(System.Security.Cryptography.ProtectedData.Unprotect(
-                    Convert.FromBase64String(protectedBase64), null,
-                    System.Security.Cryptography.DataProtectionScope.CurrentUser));
+                    Convert.FromBase64String(protectedBase64), null, System.Security.Cryptography.DataProtectionScope.CurrentUser));
             }
-            catch { return null; }
+            catch (Exception ex)
+            {
+                Log.W("password decrypt failed: " + ex.Message);
+                return null;
+            }
+        }
+
+        private static string Encrypt(string password)
+        {
+            byte[] blob = System.Security.Cryptography.ProtectedData.Protect(
+                System.Text.Encoding.UTF8.GetBytes(password), null, System.Security.Cryptography.DataProtectionScope.CurrentUser);
+            return Convert.ToBase64String(blob);
         }
     }
 
-    // Same hosting trick as the product (RdpTabs.cs AxRdpClient): an AxHost
-    // subclass whose CLSID is resolved from ProgId candidates at first use —
-    // no aximp interop assemblies involved.
+    // Windows Credential Manager (verbatim port from v1): GENERIC
+    // TERMSRV/<host> only — mstsc's DOMAIN_PASSWORD entries return an empty
+    // blob through CredRead (OS-protected), so GENERIC is the only readable
+    // interop surface (cmdkey /generic:TERMSRV/<host> compatible).
+    internal static class CredManStore
+    {
+        public sealed class Credentials
+        {
+            public string User;
+            public string Password;
+        }
+
+        [System.Runtime.InteropServices.StructLayout(System.Runtime.InteropServices.LayoutKind.Sequential, CharSet = System.Runtime.InteropServices.CharSet.Unicode)]
+        private struct CREDENTIAL
+        {
+            public int Flags;
+            public int Type;
+            public string TargetName;
+            public string Comment;
+            public System.Runtime.InteropServices.ComTypes.FILETIME LastWritten;
+            public int CredentialBlobSize;
+            public IntPtr CredentialBlob;
+            public int Persist;
+            public int AttributeCount;
+            public IntPtr Attributes;
+            public string TargetAlias;
+            public string UserName;
+        }
+
+        private const int CRED_TYPE_GENERIC = 1;
+        private const int CRED_PERSIST_LOCAL_MACHINE = 2;
+
+        [System.Runtime.InteropServices.DllImport("advapi32.dll", CharSet = System.Runtime.InteropServices.CharSet.Unicode, SetLastError = true)]
+        private static extern bool CredRead(string target, int type, int flags, out IntPtr credPtr);
+        [System.Runtime.InteropServices.DllImport("advapi32.dll", CharSet = System.Runtime.InteropServices.CharSet.Unicode, SetLastError = true)]
+        private static extern bool CredWrite([System.Runtime.InteropServices.In] ref CREDENTIAL cred, int flags);
+        [System.Runtime.InteropServices.DllImport("advapi32.dll")]
+        private static extern void CredFree(IntPtr cred);
+
+        private static string Target(string server)
+        {
+            return "TERMSRV/" + server;
+        }
+
+        // null when no readable generic credential exists — same as a read
+        // failure; the DPAPI fallback covers both
+        public static Credentials Get(string server)
+        {
+            IntPtr p;
+            if (!CredRead(Target(server), CRED_TYPE_GENERIC, 0, out p)) return null;
+            try
+            {
+                CREDENTIAL c = (CREDENTIAL)System.Runtime.InteropServices.Marshal.PtrToStructure(p, typeof(CREDENTIAL));
+                if (c.CredentialBlobSize <= 0 || string.IsNullOrEmpty(c.UserName)) return null;
+                string password = System.Runtime.InteropServices.Marshal.PtrToStringUni(c.CredentialBlob, c.CredentialBlobSize / 2);
+                if (string.IsNullOrEmpty(password)) return null;
+                Credentials r = new Credentials();
+                r.User = c.UserName;
+                r.Password = password;
+                return r;
+            }
+            finally { CredFree(p); }
+        }
+
+        // false = the write failed; callers must then NOT clear the DPAPI
+        // fallback column, or the password would be gone from both stores.
+        public static bool Set(string server, string user, string password)
+        {
+            CREDENTIAL c = new CREDENTIAL();
+            IntPtr blob = IntPtr.Zero;
+            try
+            {
+                blob = System.Runtime.InteropServices.Marshal.StringToHGlobalUni(password);
+                c.Flags = 0;
+                c.Type = CRED_TYPE_GENERIC;
+                c.TargetName = Target(server);
+                c.UserName = string.IsNullOrEmpty(user) ? null : user;
+                c.CredentialBlobSize = password.Length * 2;   // UTF-16 bytes
+                c.CredentialBlob = blob;
+                c.Persist = CRED_PERSIST_LOCAL_MACHINE;
+                if (CredWrite(ref c, 0)) return true;
+                Log.W("credman write failed '" + Target(server) + "': err=" + System.Runtime.InteropServices.Marshal.GetLastWin32Error());
+                return false;
+            }
+            catch (Exception ex)
+            {
+                Log.W("credman write failed '" + Target(server) + "': " + ex.Message);
+                return false;
+            }
+            finally { if (blob != IntPtr.Zero) System.Runtime.InteropServices.Marshal.FreeHGlobal(blob); }
+        }
+    }
+
+    // Same hosting trick as v1 (RdpTabs.cs AxRdpClient): an AxHost subclass
+    // whose CLSID is resolved from ProgId candidates at first use — no aximp
+    // interop assemblies involved.
     internal sealed class AxRdpClient : WinForms.AxHost
     {
         private static string _clsid;
@@ -146,21 +408,29 @@ namespace RdpTabsV2
     internal sealed class Session
     {
         public string Name;
+        public string Server;
+        public string UserName;
+        public string Domain;
+        public string Password;
+        public bool SavePassword;
+        public SessionConfig Config;
+        public bool ClearDpapiOnLogin;   // credential now lives in the Credential Manager: drop the legacy DPAPI column at login
         public AxRdpClient Ax;
         public WindowsFormsHost Host;
         public Button TabButton;
         public bool LoggedIn;
         public bool ConnectStarted;
+        public string LastError;
         public int ResizeRetries;
+        public int SessionW, SessionH, SessionScale = 100;
         public readonly List<KeyValuePair<int, Delegate>> Hooks = new List<KeyValuePair<int, Delegate>>();
         public WinForms.Timer ResizeTimer;
     }
 
     // Minimal mstsc-style connection bar stand-in. It MUST be a separate
     // always-on-top HWND: WPF elements cannot overlay the hosted RDP
-    // (airspace — the very constraint #397 rejected this route for), so the
-    // product's separate-window connection bar architecture carries over to
-    // a WPF shell unchanged.
+    // (airspace — knowledge note §九-1), so the product's separate-window
+    // connection bar architecture carries over to a WPF shell unchanged.
     internal sealed class ExitBarForm : WinForms.Form
     {
         public Action ExitRequested;
@@ -221,6 +491,20 @@ namespace RdpTabsV2
         private static extern bool SetWindowPos(IntPtr hWnd, IntPtr hWndInsertAfter, int X, int Y, int cx, int cy, uint flags);
         private static readonly IntPtr HwndTopmostNative = new IntPtr(-1);
 
+        // source interface + DISPIDs, from the control's type library (same
+        // values v1 uses)
+        private static readonly Guid EventsIid = new Guid("336D5562-EFA8-482E-8CB3-C5C0FC7A7DB6");
+        private const int DispidOnConnecting = 1;
+        private const int DispidOnConnected = 2;
+        private const int DispidOnLoginComplete = 3;
+        private const int DispidOnDisconnected = 4;
+        private const int DispidOnFatalError = 10;
+        private const int DispidOnWarning = 11;
+        private const int DispidOnLogonError = 22;
+        private const int DispidOnAutoReconnected = 33;
+        private const int DispidOnAuthWarningDisplayed = 18;
+        private const int DispidOnAuthWarningDismissed = 19;
+
         private readonly Grid _surface = new Grid();
         private readonly StackPanel _tabStrip = new StackPanel
         {
@@ -238,6 +522,12 @@ namespace RdpTabsV2
         private readonly TextBox _server = new TextBox { Width = 140, Margin = new Thickness(4, 4, 4, 4) };
         private readonly TextBox _user = new TextBox { Width = 110, Margin = new Thickness(4, 4, 4, 4) };
         private readonly TextBox _pass = new TextBox { Width = 110, Margin = new Thickness(4, 4, 4, 4) };
+        private readonly CheckBox _save = new CheckBox
+        {
+            Content = "save pwd",
+            Margin = new Thickness(4),
+            VerticalAlignment = VerticalAlignment.Center
+        };
         private readonly TextBlock _status = new TextBlock
         {
             Margin = new Thickness(8, 3, 8, 3),
@@ -247,35 +537,26 @@ namespace RdpTabsV2
         private StackPanel _tool;
         private Border _head;
         private Border _statusBorder;
+        private ExitBarForm _exitBar;
         private DateTime _lastEsc = DateTime.MinValue;
         private int _counter;
         private bool _fullscreen;
         private WindowStyle _prevStyle;
         private ResizeMode _prevResize;
         private double _prevLeft, _prevTop, _prevWidth, _prevHeight;
-        private ExitBarForm _exitBar;
-        // source interface + DISPIDs, from the control's type library (same
-        // values the product uses)
-        private static readonly Guid EventsIid = new Guid("336D5562-EFA8-482E-8CB3-C5C0FC7A7DB6");
-        private const int DispidOnConnecting = 1;
-        private const int DispidOnConnected = 2;
-        private const int DispidOnLoginComplete = 3;
-        private const int DispidOnDisconnected = 4;
-        private const int DispidOnFatalError = 10;
-        private const int DispidOnLogonError = 22;
         private static readonly Brush Accent =
             new SolidColorBrush(Color.FromRgb(0x0F, 0x6C, 0xBD));
 
         public MainWindow()
         {
-            Title = "RdpTabs v2 spike (WPF shell + WinForms RDP host)";
+            string ver = System.Reflection.Assembly.GetExecutingAssembly().GetName().Version.ToString();
+            Title = "RdpTabs v2 (M1) " + ver;
             Width = 1260;
             Height = 700;
             Background = new SolidColorBrush(Color.FromRgb(0xfa, 0xfa, 0xfa));
 
             var root = new DockPanel();
 
-            // toolbar row
             _tool = new StackPanel
             {
                 Orientation = Orientation.Horizontal,
@@ -318,15 +599,16 @@ namespace RdpTabsV2
             });
             _pass.FontFamily = new FontFamily("Consolas");
             _tool.Children.Add(_pass);
+            _tool.Children.Add(_save);
             var add = new Button { Content = "New session (connect)", Padding = new Thickness(10, 4, 10, 4), Margin = new Thickness(4) };
-            add.Click += delegate { AddSession(); };
+            add.Click += delegate { AddSessionFromToolbar(); };
             _tool.Children.Add(add);
             var fs = new Button { Content = "Toggle fullscreen", Padding = new Thickness(10, 4, 10, 4), Margin = new Thickness(4) };
             fs.Click += delegate { ToggleFullscreen(); };
             _tool.Children.Add(fs);
             var hint = new TextBlock
             {
-                Text = "1) switch tabs / click toolbar<->RDP / type in RDP   2) fullscreen   3) drag across screens",
+                Text = "M1: full pipeline (config/history/credman/events) — dialog lands in M2",
                 VerticalAlignment = VerticalAlignment.Center,
                 Margin = new Thickness(12, 0, 0, 0),
                 Foreground = Brushes.Gray
@@ -353,13 +635,6 @@ namespace RdpTabsV2
             DockPanel.SetDock(_statusBorder, Dock.Bottom);
             root.Children.Add(_statusBorder);
 
-            // NOTE: no global Esc here on purpose. A thread-level key filter
-            // would also see Esc pressed INSIDE the remote session (terminal
-            // workflows use it constantly) and tear fullscreen down mid-work —
-            // measured 18:39 in this very log. Fullscreen exits via the exit
-            // bar (button / Esc on the bar) or Esc while a WPF element has
-            // keyboard focus (OnPreviewKeyDown below).
-
             // RDP surface area: all session hosts stacked, one visible
             root.Children.Add(_surface);
             _surface.Background = new SolidColorBrush(Color.FromRgb(0x10, 0x10, 0x10));
@@ -367,7 +642,7 @@ namespace RdpTabsV2
 
             Log.Sink = delegate(string s) { _status.Text = s; };
 
-            // fullscreen topmost follows the foreground (product SetTopmost
+            // fullscreen topmost follows the foreground (v1 SetTopmost
             // semantic): while the session owns the foreground it is a true
             // fullscreen (local taskbar suppressed); Alt+Tab away drops it so
             // other windows can come forward; clicking back restores it
@@ -375,13 +650,37 @@ namespace RdpTabsV2
             Deactivated += delegate { if (_fullscreen) Topmost = false; };
 
             // focus trail: every keyboard-focus change and mouse press lands
-            // in the log — this is pitfall 1's evidence
+            // in the log (pitfall 1 evidence)
             GotKeyboardFocus += delegate(object s, KeyboardFocusChangedEventArgs e)
             { Log.W("kbFocus -> " + Describe(e.NewFocus)); };
             LostKeyboardFocus += delegate(object s, KeyboardFocusChangedEventArgs e)
             { Log.W("kbFocus lost " + Describe(e.OldFocus)); };
             PreviewMouseDown += delegate(object s, MouseButtonEventArgs e)
             { Log.W("mousedown on " + e.OriginalSource.GetType().Name); };
+        }
+
+        // recent pick: fill the three boxes (password via the store's DPAPI
+        // blob, with the Credential Manager as fallback — v1 FillFromRecent)
+        private void FillRecent()
+        {
+            if (_recent.SelectedIndex < 0 || _recent.SelectedIndex >= _recentEntries.Count) return;
+            HistoryStore.Entry e = _recentEntries[_recent.SelectedIndex];
+            _server.Text = e.Server;
+            _user.Text = e.User;
+            string pwd = HistoryStore.Decrypt(e.ProtectedPassword);
+            if (string.IsNullOrEmpty(pwd))
+            {
+                CredManStore.Credentials cc = CredManStore.Get(e.Server);   // credman first, DPAPI is the fallback
+                if (cc != null)
+                {
+                    pwd = cc.Password;
+                    if (_user.Text.Trim().Length == 0 && !string.IsNullOrEmpty(cc.User)) _user.Text = cc.User;
+                }
+            }
+            _pass.Text = pwd ?? "";
+            _save.IsChecked = pwd != null;
+            SessionConfig c = SessionConfig.Parse(e.Config);
+            Log.W("recent pick '" + e.Server + "' config: " + c.Serialize());
         }
 
         private static string Describe(object o)
@@ -393,7 +692,8 @@ namespace RdpTabsV2
         }
 
         // Esc exits fullscreen; debounced because the same keypress can arrive
-        // through both the thread filter and the WPF keyboard path
+        // through more than one path. Only meaningful while a WPF element owns
+        // the keyboard — when the RDP has focus, Esc belongs to the remote.
         private void EscExit()
         {
             if (!_fullscreen) return;
@@ -408,30 +708,94 @@ namespace RdpTabsV2
             if (e.Key == Key.Escape) EscExit();
         }
 
-        // recent pick: fill the three boxes (password via the store's DPAPI blob)
-        private void FillRecent()
+        // per-server config from history
+        private static SessionConfig LoadConfigFor(string server)
         {
-            if (_recent.SelectedIndex < 0 || _recent.SelectedIndex >= _recentEntries.Count) return;
-            HistoryStore.Entry e = _recentEntries[_recent.SelectedIndex];
-            _server.Text = e.Server;
-            _user.Text = e.User;
-            string pwd = HistoryStore.Decrypt(e.ProtectedPassword);
-            if (!string.IsNullOrEmpty(pwd)) _pass.Text = pwd;
+            foreach (HistoryStore.Entry e in HistoryStore.Load())
+                if (string.Equals(e.Server, server, StringComparison.OrdinalIgnoreCase))
+                    return SessionConfig.Parse(e.Config);
+            return new SessionConfig();
         }
 
-        private void AddSession()
+        private void AddSessionFromToolbar()
         {
             string server = _server.Text.Trim();
             if (server.Length == 0) { Log.W("server required"); return; }
+            Session open = FindOpenSessionByServer(server);
+            if (open != null)
+            {
+                ShowSession(open);
+                Activate();
+                Log.W("session for '" + server + "' already open, switched to it");
+                return;
+            }
+            // empty password box: try the Credential Manager (seeds via
+            // a previous save or cmdkey /generic:TERMSRV/<host>)
+            CredManStore.Credentials cc = null;
+            string pwd = _pass.Text;
+            if (pwd.Length == 0)
+            {
+                cc = CredManStore.Get(server);
+                if (cc != null)
+                {
+                    pwd = cc.Password;
+                    Log.W("password from credential manager for '" + server + "'");
+                }
+            }
+            string connectUser = _user.Text.Trim();
+            if (connectUser.Length == 0 && cc != null && !string.IsNullOrEmpty(cc.User)) connectUser = cc.User;
+            bool save = _save.IsChecked == true;
+            // Save checkbox writes the Credential Manager (the DPAPI column is
+            // retired for this server once credman holds it; a failed write
+            // keeps the column intact) — v1 OpenConnect semantic
+            bool savedToCredman = false;
+            if (save)
+                savedToCredman = CredManStore.Set(server, connectUser, pwd);
+            AddSession(server, connectUser, pwd, "", save, LoadConfigFor(server), savedToCredman || cc != null);
+        }
+
+        private Session FindOpenSessionByServer(string server)
+        {
+            foreach (Session s in _sessions)
+                if (string.Equals(s.Server, server, StringComparison.OrdinalIgnoreCase))
+                    return s;
+            return null;
+        }
+
+        private void AddSession(string server, string user, string password, string domain, bool savePassword, SessionConfig cfg, bool clearDpapi)
+        {
+            AxRdpClient ax;
+            try
+            {
+                ax = new AxRdpClient();
+            }
+            catch (Exception ex)
+            {
+                Log.W("control create failed: " + ex);
+                MessageBox.Show(this, "RDP control could not be created:\n\n" + ex,
+                    "RDP ActiveX unavailable", MessageBoxButton.OK, MessageBoxImage.Error);
+                return;
+            }
             _counter++;
             string name = "S" + _counter;
 
-            AxRdpClient ax = new AxRdpClient();
             ax.GotFocus += delegate { Log.W(name + " ax GotFocus"); };
             ax.LostFocus += delegate { Log.W(name + " ax LostFocus"); };
             var host = new WindowsFormsHost { Child = ax, Background = Brushes.Black };
-            var s = new Session { Name = name, Ax = ax, Host = host };
-            host.SizeChanged += delegate { ScheduleResize(s); };
+            var s = new Session
+            {
+                Name = name,
+                Server = server,
+                UserName = user,
+                Domain = domain,
+                Password = password,
+                SavePassword = savePassword,
+                Config = cfg ?? LoadConfigFor(server),
+                ClearDpapiOnLogin = clearDpapi,
+                Ax = ax,
+                Host = host
+            };
+            host.SizeChanged += delegate { ScheduleRemoteSizeUpdate(s, 300); };
             _surface.Children.Add(host);
             _sessions.Add(s);
 
@@ -445,8 +809,11 @@ namespace RdpTabsV2
             s.TabButton = btn;
             _tabStrip.Children.Add(btn);
 
-            Log.W("session " + name + " created for '" + server + "'");
+            Log.W("session " + name + " created for '" + server + "' config: " + s.Config.Serialize());
             ShowSession(s);
+
+            s.ResizeTimer = new WinForms.Timer { Interval = 300 };
+            s.ResizeTimer.Tick += delegate { s.ResizeTimer.Stop(); UpdateRemoteSize(s); };
 
             bool started = false;
             host.Loaded += delegate
@@ -455,7 +822,7 @@ namespace RdpTabsV2
                 started = true;
                 Dispatcher.BeginInvoke(new Action(delegate
                 {
-                    Connect(s, server, _user.Text.Trim(), _pass.Text);
+                    ConfigureAndConnect(s);
                 }), System.Windows.Threading.DispatcherPriority.Background);
             };
         }
@@ -475,7 +842,9 @@ namespace RdpTabsV2
             }
         }
 
-        private void Connect(Session s, string server, string user, string pass)
+        // Everything the connection needs is configured BEFORE Connect (v1's
+        // order), shared by first connect and manual reconnect.
+        private void ConfigureAndConnect(Session s)
         {
             if (s.ConnectStarted) return;
             s.ConnectStarted = true;
@@ -483,21 +852,57 @@ namespace RdpTabsV2
             {
                 dynamic ocx = s.Ax.RawOcx;
                 HookEvents(s);
-                ocx.Server = server;
-                if (!string.IsNullOrEmpty(user)) ocx.UserName = user;
-                ocx.DesktopWidth = Math.Max(800, s.Ax.Width);
-                ocx.DesktopHeight = Math.Max(600, s.Ax.Height);
-                ocx.ColorDepth = 32;
-                ocx.AdvancedSettings2.SmartSizing = true;
-                ocx.AdvancedSettings2.RedirectDrives = true;   // \\tsclient shares, same as the product
-                ocx.AdvancedSettings2.RDPPort = 3389;
-                ocx.AdvancedSettings2.EnableCredSspSupport = true;
-                // Win key / Win+R forward to the remote (product default since
-                // 2026-12-11; default mode 2 keeps them on the local machine)
-                ocx.SecuredSettings.KeyboardHookMode = 1;
-                if (!string.IsNullOrEmpty(pass)) ocx.AdvancedSettings2.ClearTextPassword = pass;
+                ocx.Server = s.Server;
+                if (s.UserName.Length > 0) ocx.UserName = s.UserName;
+                if (s.Domain.Length > 0) ocx.Domain = s.Domain;
+
+                // Log the raw defaults before we touch them (evidence trail).
+                Log.W(string.Format("defaults '{0}': KeyboardHookMode={1} EnableCredSspSupport={2} AuthenticationLevel={3} RedirectClipboard={4} RedirectPrinters={5}",
+                    s.Server,
+                    SafeGet(delegate { return (object)ocx.SecuredSettings.KeyboardHookMode; }),
+                    SafeGet(delegate { return (object)ocx.AdvancedSettings2.EnableCredSspSupport; }),
+                    SafeGet(delegate { return (object)ocx.AdvancedSettings2.AuthenticationLevel; }),
+                    SafeGet(delegate { return (object)ocx.AdvancedSettings2.RedirectClipboard; }),
+                    SafeGet(delegate { return (object)ocx.AdvancedSettings2.RedirectPrinters; })));
+
+                // v1 negotiates the desktop at the window/fullscreen size; M2
+                // ports that negotiation — for M1 the visible control size is
+                // the truth (it is the tab-sized window at this stage).
+                TrySet(delegate { ocx.DesktopWidth = Math.Max(800, s.Ax.Width); }, "DesktopWidth");
+                TrySet(delegate { ocx.DesktopHeight = Math.Max(600, s.Ax.Height); }, "DesktopHeight");
+                TrySet(delegate { ocx.ColorDepth = s.Config.ColorDepth; }, "ColorDepth");
+                TrySet(delegate { ocx.AdvancedSettings2.SmartSizing = true; }, "SmartSizing");
+                TrySet(delegate { ocx.AdvancedSettings2.RDPPort = s.Config.Port; }, "RDPPort");
+                // Without CredSspSupport an NLA-only server rejects the
+                // connection with reason 2825 (v1, measured 2026-12-11).
+                TrySet(delegate { ocx.AdvancedSettings2.EnableCredSspSupport = true; }, "EnableCredSspSupport");
+                // Server certificate policy (v1, decided 2026-12-17): accept
+                // silently — 0 = no server authentication, 2 = mstsc's warn
+                // prompt, rejected because the bare control does not persist
+                // accepted fingerprints (would prompt every connect).
+                TrySet(delegate { ocx.AdvancedSettings2.AuthenticationLevel = 0; }, "AuthenticationLevel=0");
+                // Win key / Win+R forward to the remote (v1, measured
+                // 2026-12-11; default mode 2 keeps them local).
+                TrySet(delegate { ocx.SecuredSettings.KeyboardHookMode = 1; }, "KeyboardHookMode=1");
+                // Redirect flags are per-server config (Advanced section, M2).
+                // Raw OCX defaults, measured 2026-12-17 via COM: RedirectDrives
+                // =False, RedirectClipboard=True, RedirectPrinters=False.
+                TrySet(delegate { ocx.AdvancedSettings2.RedirectDrives = s.Config.RedirectDrives; }, "RedirectDrives");
+                TrySet(delegate { ocx.AdvancedSettings2.RedirectClipboard = s.Config.RedirectClipboard; }, "RedirectClipboard");
+                TrySet(delegate { ocx.AdvancedSettings2.RedirectPrinters = s.Config.RedirectPrinters; }, "RedirectPrinters");
+                if (s.Password.Length > 0)
+                    TrySet(delegate { ocx.AdvancedSettings2.ClearTextPassword = s.Password; }, "ClearTextPassword");
+
+                Log.W(string.Format("cfg '{0}': server={1} user='{2}' desk={3}x{4} depth={5} port={6}",
+                    s.Server, SafeGet(delegate { return (object)ocx.Server; }),
+                    SafeGet(delegate { return (object)ocx.UserName; }),
+                    SafeGet(delegate { return (int)ocx.DesktopWidth; }),
+                    SafeGet(delegate { return (int)ocx.DesktopHeight; }),
+                    SafeGet(delegate { return (int)ocx.ColorDepth; }),
+                    SafeGet(delegate { return (int)ocx.AdvancedSettings2.RDPPort; })));
+
                 ocx.Connect();
-                Log.W(s.Name + " Connect() returned, ax=" + s.Ax.Width + "x" + s.Ax.Height);
+                Log.W(s.Name + " Connect() returned; Connected=" + SafeConnected(ocx));
             }
             catch (Exception ex)
             {
@@ -506,20 +911,29 @@ namespace RdpTabsV2
             }
         }
 
-        // Connection-state events land in the log: this is what tells a real
-        // rendering failure (OnConnected but white surface) apart from the
-        // single-session kick (OnDisconnected reason/desc) or a bad logon
-        // (OnLogonError). Same ComEventsHelper mechanism as the product.
+        // Connection-state events (verbatim port from v1's HookEvents; the
+        // disconnect MessageBox becomes a log line in M1).
         private void HookEvents(Session s)
         {
             Action<string> plain = delegate(string m) { Log.W(s.Name + " event " + m); };
+            Action<string, int> code = delegate(string evt, int c)
+            {
+                Log.W(s.Name + " event " + evt + " code=" + c);
+                s.LastError = evt + " " + c;
+            };
             Hook(s, DispidOnConnecting, new Action(delegate { plain("OnConnecting"); }));
             Hook(s, DispidOnConnected, new Action(delegate { plain("OnConnected"); }));
             Hook(s, DispidOnLoginComplete, new Action(delegate
             {
                 plain("OnLoginComplete");
+                s.LastError = null;
                 s.LoggedIn = true;
-                ScheduleResize(s);
+                // start-page history; credman-backed servers drop the legacy
+                // DPAPI column (v1 semantic)
+                HistoryStore.Touch(s.Server, s.UserName,
+                    s.SavePassword && !s.ClearDpapiOnLogin ? s.Password : null,
+                    s.Config.Serialize());
+                ScheduleRemoteSizeUpdate(s, 1000);
             }));
             Hook(s, DispidOnDisconnected, new Action<int>(delegate(int reason)
             {
@@ -528,10 +942,15 @@ namespace RdpTabsV2
                 try { ext = (int)((dynamic)s.Ax.RawOcx).ExtendedDisconnectReason; } catch { }
                 try { desc = (string)((dynamic)s.Ax.RawOcx).GetErrorDescription(reason, ext); } catch { }
                 Log.W(s.Name + " event OnDisconnected reason=" + reason + " extended=" + ext + " desc='" + desc + "'");
+                s.LastError = "error " + reason + ": " + desc;
                 s.LoggedIn = false;
             }));
-            Hook(s, DispidOnFatalError, new Action<int>(delegate(int c) { plain("OnFatalError code=" + c); }));
-            Hook(s, DispidOnLogonError, new Action<int>(delegate(int c) { plain("OnLogonError code=" + c); }));
+            Hook(s, DispidOnFatalError, new Action<int>(delegate(int c) { code("OnFatalError", c); }));
+            Hook(s, DispidOnWarning, new Action<int>(delegate(int c) { code("OnWarning", c); }));
+            Hook(s, DispidOnLogonError, new Action<int>(delegate(int c) { code("OnLogonError", c); }));
+            Hook(s, DispidOnAuthWarningDisplayed, new Action(delegate { plain("OnAuthenticationWarningDisplayed"); }));
+            Hook(s, DispidOnAuthWarningDismissed, new Action(delegate { plain("OnAuthenticationWarningDismissed"); }));
+            Hook(s, DispidOnAutoReconnected, new Action(delegate { plain("OnAutoReconnected"); }));
             Log.W(s.Name + " events hooked: " + s.Hooks.Count);
         }
 
@@ -539,56 +958,84 @@ namespace RdpTabsV2
         {
             try
             {
+                // Combine returns void; Remove() needs the very same delegate.
                 System.Runtime.InteropServices.ComEventsHelper.Combine(s.Ax.RawOcx, EventsIid, dispid, d);
                 s.Hooks.Add(new KeyValuePair<int, Delegate>(dispid, d));
             }
-            catch (Exception ex) { Log.W("hook dispid " + dispid + " failed: " + ex.Message); }
+            catch (Exception ex)
+            {
+                Log.W("hook dispid " + dispid + " failed: " + ex.Message);
+            }
         }
 
-        private void ScheduleResize(Session s)
+        private static void TrySet(Action a, string name)
         {
-            if (s.ResizeTimer == null)
-            {
-                s.ResizeTimer = new WinForms.Timer { Interval = 300 };
-                s.ResizeTimer.Tick += delegate { s.ResizeTimer.Stop(); DoResize(s); };
-            }
+            try { a(); }
+            catch (Exception ex) { Log.W("set " + name + " failed: " + ex.Message); }
+        }
+
+        private static string SafeGet(Func<object> f)
+        {
+            try { object v = f(); return v == null ? "?" : v.ToString(); }
+            catch { return "?"; }
+        }
+
+        private static int SafeConnected(dynamic ocx)
+        {
+            try { return (int)ocx.Connected; }
+            catch { return -1; }
+        }
+
+        private static void ScheduleRemoteSizeUpdate(Session s, int delayMs)
+        {
+            if (s.ResizeTimer == null) return;
+            s.ResizeTimer.Interval = delayMs;
             s.ResizeTimer.Stop();
             s.ResizeTimer.Start();
         }
 
-        private void DoResize(Session s)
+        // The remote session keeps the resolution it had at Connect() time;
+        // ask the server to resize when our surface changes (v1 verbatim,
+        // control references swapped).
+        private static void UpdateRemoteSize(Session s)
         {
             try
             {
                 dynamic ocx = s.Ax.RawOcx;
-                int lw = Math.Max(200, s.Ax.Width);
-                int lh = Math.Max(150, s.Ax.Height);
+                if (!s.LoggedIn || (int)ocx.Connected != 1) return;
+                int lw = s.Ax.ClientSize.Width, lh = s.Ax.ClientSize.Height;
+                if (lw <= 0 || lh <= 0) return;
                 int scale = (int)Math.Round(s.Ax.DeviceDpi * 100.0 / 96.0);
-                if (!s.LoggedIn || (int)ocx.Connected != 1)
-                {
-                    Log.W(s.Name + " size: ax=" + lw + "x" + lh + " dpi=" + s.Ax.DeviceDpi + " (not live, skip resize)");
-                    return;
-                }
-                ocx.UpdateSessionDisplaySettings(lw, lh, lw * scale / 100, lh * scale / 100, 0, scale, scale);
+
+                // Nothing to do when the session already has this size and scale.
+                if (scale == s.SessionScale && lw == s.SessionW && lh == s.SessionH) return;
+
+                int pw = lw * scale / 100, ph = lh * scale / 100;
+                ocx.UpdateSessionDisplaySettings(lw, lh, pw, ph, 0, scale, scale);
                 s.ResizeRetries = 0;
-                Log.W(s.Name + " session resized to " + lw + "x" + lh + " (dpi scale " + scale + "%)");
-            }
-            catch (System.Runtime.InteropServices.COMException cex)
-            {
-                // E_UNEXPECTED: session not ready for a resize yet — retry a
-                // few times like the product does
-                if (cex.HResult == unchecked((int)0x8000FFFF) && s.ResizeRetries < 5)
-                {
-                    s.ResizeRetries++;
-                    Log.W(s.Name + " resize E_UNEXPECTED, retry " + s.ResizeRetries + "/5");
-                    ScheduleResize(s);
-                    return;
-                }
-                Log.W(s.Name + " resize failed: " + cex.Message);
+                s.SessionW = lw;
+                s.SessionH = lh;
+                s.SessionScale = scale;
+                var scr = WinForms.Screen.FromControl(s.Ax);
+                Log.W(string.Format("{0}: session resized to {1}x{2} (dpi scale {3}%, control dpi {4}, monitor {5} {6}x{7})",
+                    s.Name, lw, lh, scale, s.Ax.DeviceDpi, scr.DeviceName, scr.Bounds.Width, scr.Bounds.Height));
             }
             catch (Exception ex)
             {
-                Log.W(s.Name + " resize failed: " + ex.Message);
+                int hr = ex.HResult;
+                for (var inner = ex.InnerException; inner != null; inner = inner.InnerException)
+                    hr = inner.HResult;
+
+                // 0x8000FFFF E_UNEXPECTED: the session is not ready for a
+                // resize yet — retry a few times (v1 semantic).
+                if (hr == unchecked((int)0x8000FFFF) && s.ResizeRetries < 5)
+                {
+                    s.ResizeRetries++;
+                    ScheduleRemoteSizeUpdate(s, 1000);
+                    return;
+                }
+                s.ResizeRetries = 0;
+                Log.W(s.Name + ": UpdateSessionDisplaySettings failed: " + ex.Message);
             }
         }
 
@@ -602,17 +1049,15 @@ namespace RdpTabsV2
                 _prevLeft = Left; _prevTop = Top; _prevWidth = Width; _prevHeight = Height;
                 WindowStyle = WindowStyle.None;
                 ResizeMode = ResizeMode.NoResize;
-                // hold the local taskbar down for the whole fullscreen session
-                Topmost = true;
                 // real fullscreen: hide the shell chrome — the RDP surface is
                 // the whole screen, remote taskbar lands where the remote puts it
                 _tool.Visibility = Visibility.Collapsed;
                 _head.Visibility = Visibility.Collapsed;
                 _statusBorder.Visibility = Visibility.Collapsed;
                 // span the WHOLE monitor, local taskbar included — a maximized
-                // borderless window only covers the work area, which reads as
-                // "not really fullscreen". Physical px → DIPs via the window's
-                // current DPI transform.
+                // borderless window only covers the work area (§九-4). Native
+                // physical-pixel bounds + TOPMOST in one call, immune to any
+                // WPF DIP rounding on mixed-DPI screens.
                 var interop = new System.Windows.Interop.WindowInteropHelper(this);
                 var scr = WinForms.Screen.FromHandle(interop.Handle);
                 var src = (System.Windows.Interop.HwndSource)PresentationSource.FromVisual(this);
@@ -621,10 +1066,11 @@ namespace RdpTabsV2
                 Top = scr.Bounds.Top / m;
                 Width = scr.Bounds.Width / m;
                 Height = scr.Bounds.Height / m;
-                // native final say: physical-pixel bounds + TOPMOST in one
-                // call — immune to any WPF DIP rounding on mixed-DPI screens
                 SetWindowPos(interop.Handle, HwndTopmostNative,
                     scr.Bounds.Left, scr.Bounds.Top, scr.Bounds.Width, scr.Bounds.Height, 0);
+                // hold the local taskbar down while we own the foreground —
+                // the Activated/Deactivated handlers gate it afterwards
+                Topmost = true;
                 Log.W("fullscreen ON: monitor " + scr.DeviceName + " " + scr.Bounds.Width + "x" + scr.Bounds.Height + " dpiXf=" + m.ToString("F2"));
                 _exitBar = new ExitBarForm();
                 _exitBar.ExitRequested = delegate { if (_fullscreen) ToggleFullscreen(); };
@@ -640,10 +1086,10 @@ namespace RdpTabsV2
                 ResizeMode = _prevResize;
                 Left = _prevLeft; Top = _prevTop; Width = _prevWidth; Height = _prevHeight;
                 Topmost = false;
-                if (_exitBar != null) { _exitBar.Close(); _exitBar.Dispose(); _exitBar = null; }
                 _tool.Visibility = Visibility.Visible;
                 _head.Visibility = Visibility.Visible;
                 _statusBorder.Visibility = Visibility.Visible;
+                if (_exitBar != null) { _exitBar.Close(); _exitBar.Dispose(); _exitBar = null; }
                 Log.W("fullscreen OFF");
             }
         }
