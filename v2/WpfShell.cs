@@ -485,6 +485,269 @@ namespace RdpTabsV2
         }
     }
 
+    // The connect dialog — v1 ConnectForm semantics on WPF: recent combo,
+    // DPAPI + Credential Manager prefill, save-to-credman, collapsible
+    // Advanced section (port / color depth / redirects). Advanced collapses
+    // via Visibility so SizeToContent tracks it (no v1-style manual geometry).
+    internal sealed class ConnectDialog : Window
+    {
+        private readonly TextBox _server = new TextBox();
+        private readonly TextBox _user = new TextBox();
+        private readonly TextBox _pass = new TextBox { FontFamily = new FontFamily("Consolas") };
+        private readonly TextBox _domain = new TextBox();
+        private readonly CheckBox _save = new CheckBox { Content = "Save password" };
+        private readonly ComboBox _recent = new ComboBox { Width = 220, HorizontalAlignment = HorizontalAlignment.Left };
+        private readonly List<HistoryStore.Entry> _recentEntries = new List<HistoryStore.Entry>();
+        private readonly TextBox _port = new TextBox { Text = "3389", Width = 64 };
+        private readonly ComboBox _color = new ComboBox { Width = 64 };
+        private readonly CheckBox _cbDrives = new CheckBox { Content = "Drives", Margin = new Thickness(0, 0, 12, 0), IsChecked = true };
+        private readonly CheckBox _cbClip = new CheckBox { Content = "Clipboard", Margin = new Thickness(0, 0, 12, 0), IsChecked = true };
+        private readonly CheckBox _cbPrn = new CheckBox { Content = "Printers" };
+        private readonly StackPanel _advPanel = new StackPanel { Visibility = Visibility.Collapsed };
+        private readonly TextBlock _advToggle = new TextBlock
+        {
+            Text = "▸ Advanced",
+            Foreground = new SolidColorBrush(Color.FromRgb(0x0F, 0x6C, 0xBD)),
+            Cursor = Cursors.Hand,
+            HorizontalAlignment = HorizontalAlignment.Left
+        };
+
+        public string Server { get { return _server.Text.Trim(); } }
+        public string UserName { get { return _user.Text.Trim(); } }
+        public string Password { get { return _pass.Text; } }
+        public string Domain { get { return _domain.Text.Trim(); } }
+        public bool SavePassword { get { return _save.IsChecked == true; } }
+
+        // Advanced section values as chosen; shipped defaults when untouched
+        public SessionConfig Config
+        {
+            get
+            {
+                SessionConfig c = new SessionConfig();
+                int p;
+                if (int.TryParse(_port.Text.Trim(), out p) && p > 0 && p < 65536) c.Port = p;
+                string cs = _color.SelectedItem as string;
+                if (cs == "16" || cs == "24" || cs == "32") c.ColorDepth = int.Parse(cs);
+                c.RedirectDrives = _cbDrives.IsChecked == true;
+                c.RedirectClipboard = _cbClip.IsChecked == true;
+                c.RedirectPrinters = _cbPrn.IsChecked == true;
+                return c;
+            }
+        }
+
+        public ConnectDialog(string presetServer, string presetUser, string presetPassword, SessionConfig presetConfig = null)
+        {
+            Title = "New RDP Connection";
+            Width = 460;
+            SizeToContent = SizeToContent.Height;
+            ResizeMode = ResizeMode.NoResize;
+            WindowStartupLocation = WindowStartupLocation.CenterOwner;
+            Background = new SolidColorBrush(Color.FromRgb(0xfa, 0xfa, 0xfa));
+
+            var grid = new Grid { Margin = new Thickness(20, 16, 20, 12) };
+            grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(92) });
+            grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            int row = 0;
+
+            var recentEntries = HistoryStore.Load();
+            foreach (HistoryStore.Entry e in recentEntries)
+            {
+                _recentEntries.Add(e);
+                _recent.Items.Add(e.Server + (string.IsNullOrEmpty(e.User) ? "" : "  ·  " + e.User));
+            }
+            if (_recentEntries.Count > 0)
+            {
+                row = AddRow(grid, row, "Recent", _recent);
+                int preselect = -1;
+                for (int i = 0; i < _recentEntries.Count; i++)
+                {
+                    HistoryStore.Entry e = _recentEntries[i];
+                    if (string.Equals(e.Server, presetServer, StringComparison.OrdinalIgnoreCase) &&
+                        (presetUser == null || string.Equals(e.User, presetUser, StringComparison.OrdinalIgnoreCase)))
+                        preselect = i;
+                }
+                if (preselect >= 0) _recent.SelectedIndex = preselect;   // before wiring: no ctor-time fire
+            }
+
+            row = AddRow(grid, row, "Server", _server);
+            row = AddRow(grid, row, "User name", _user);
+            row = AddRow(grid, row, "Password", _pass);
+            row = AddRow(grid, row, "Domain", _domain);
+
+            // hint row
+            grid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+            var hint = new TextBlock
+            {
+                Text = "host or host:port (3389 by default)",
+                FontSize = 11,
+                Foreground = new SolidColorBrush(Color.FromRgb(0x96, 0x96, 0x96)),
+                Margin = new Thickness(0, 2, 0, 6)
+            };
+            Grid.SetRow(hint, row); Grid.SetColumn(hint, 1);
+            grid.Children.Add(hint);
+            row++;
+
+            // save + advanced toggle row
+            grid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+            var saveRow = new StackPanel { Orientation = Orientation.Horizontal };
+            saveRow.Children.Add(_save);
+            _advToggle.MouseLeftButtonDown += delegate { ToggleAdvanced(); };
+            saveRow.Children.Add(new TextBlock
+            {
+                Text = "        ",
+                VerticalAlignment = VerticalAlignment.Center
+            });
+            saveRow.Children.Add(_advToggle);
+            Grid.SetRow(saveRow, row); Grid.SetColumn(saveRow, 1);
+            grid.Children.Add(saveRow);
+            row++;
+
+            // advanced section (collapsed): port / color / redirect checkboxes
+            var advLine = new StackPanel { Orientation = Orientation.Horizontal };
+            advLine.Children.Add(new TextBlock
+            {
+                Text = "Port",
+                Foreground = Brushes.Gray,
+                VerticalAlignment = VerticalAlignment.Center,
+                Margin = new Thickness(0, 0, 8, 0)
+            });
+            advLine.Children.Add(_port);
+            advLine.Children.Add(new TextBlock
+            {
+                Text = "Color",
+                Foreground = Brushes.Gray,
+                VerticalAlignment = VerticalAlignment.Center,
+                Margin = new Thickness(16, 0, 8, 0)
+            });
+            _color.Items.Add("32"); _color.Items.Add("24"); _color.Items.Add("16");
+            _color.SelectedIndex = 0;
+            advLine.Children.Add(_color);
+            _advPanel.Children.Add(advLine);
+            var advChecks = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(0, 8, 0, 0) };
+            advChecks.Children.Add(_cbDrives);
+            advChecks.Children.Add(_cbClip);
+            advChecks.Children.Add(_cbPrn);
+            _advPanel.Children.Add(advChecks);
+            Grid.SetRow(_advPanel, row); Grid.SetColumn(_advPanel, 1);
+            grid.Children.Add(_advPanel);
+            row++;
+
+            // buttons row
+            grid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+            var buttons = new StackPanel
+            {
+                Orientation = Orientation.Horizontal,
+                HorizontalAlignment = HorizontalAlignment.Right,
+                Margin = new Thickness(0, 14, 0, 0)
+            };
+            var connect = new Button
+            {
+                Content = "Connect",
+                Padding = new Thickness(18, 5, 18, 5),
+                IsDefault = true,
+                Background = new SolidColorBrush(Color.FromRgb(0x0F, 0x6C, 0xBD)),
+                Foreground = Brushes.White,
+                BorderThickness = new Thickness(0)
+            };
+            connect.Click += delegate { DialogResult = true; };
+            var cancel = new Button
+            {
+                Content = "Cancel",
+                Padding = new Thickness(18, 5, 18, 5),
+                Margin = new Thickness(8, 0, 0, 0),
+                IsCancel = true
+            };
+            buttons.Children.Add(connect);
+            buttons.Children.Add(cancel);
+            Grid.SetRow(buttons, row); Grid.SetColumn(buttons, 0); Grid.SetColumnSpan(buttons, 2);
+            grid.Children.Add(buttons);
+
+            Content = grid;
+
+            // preset from the caller (history edit path); defaults otherwise
+            if (presetConfig != null)
+            {
+                _port.Text = presetConfig.Port.ToString();
+                _color.SelectedItem = presetConfig.ColorDepth.ToString();
+                _cbDrives.IsChecked = presetConfig.RedirectDrives;
+                _cbClip.IsChecked = presetConfig.RedirectClipboard;
+                _cbPrn.IsChecked = presetConfig.RedirectPrinters;
+            }
+
+            // Credential Manager prefill (v1 ctor semantic): nothing preset and
+            // a generic TERMSRV credential exists for the server
+            if (presetPassword == null && presetServer != null && presetServer.Length > 0 && _pass.Text.Length == 0)
+            {
+                CredManStore.Credentials cc = CredManStore.Get(presetServer);
+                if (cc != null)
+                {
+                    _pass.Text = cc.Password;
+                    if (_user.Text.Trim().Length == 0 && !string.IsNullOrEmpty(cc.User)) _user.Text = cc.User;
+                    _save.IsChecked = true;
+                }
+            }
+
+            // wire only after every field FillRecent touches exists (v1 rule)
+            if (_recentEntries.Count > 0)
+                _recent.SelectionChanged += delegate { FillRecent(); };
+        }
+
+        // fills identity/password/config from the history entry picked in the
+        // Recent combo (v1 FillFromRecent + Credential Manager fallback)
+        private void FillRecent()
+        {
+            if (_recent.SelectedIndex < 0 || _recent.SelectedIndex >= _recentEntries.Count) return;
+            HistoryStore.Entry e = _recentEntries[_recent.SelectedIndex];
+            _server.Text = e.Server;
+            _user.Text = e.User;
+            string pwd = HistoryStore.Decrypt(e.ProtectedPassword);
+            if (string.IsNullOrEmpty(pwd))
+            {
+                CredManStore.Credentials cc = CredManStore.Get(e.Server);   // credman first, DPAPI is the fallback
+                if (cc != null)
+                {
+                    pwd = cc.Password;
+                    if (_user.Text.Trim().Length == 0 && !string.IsNullOrEmpty(cc.User)) _user.Text = cc.User;
+                }
+            }
+            _pass.Text = pwd ?? "";
+            _save.IsChecked = pwd != null;
+            SessionConfig c = SessionConfig.Parse(e.Config);
+            _port.Text = c.Port.ToString();
+            _color.SelectedItem = c.ColorDepth.ToString();
+            _cbDrives.IsChecked = c.RedirectDrives;
+            _cbClip.IsChecked = c.RedirectClipboard;
+            _cbPrn.IsChecked = c.RedirectPrinters;
+        }
+
+        private void ToggleAdvanced()
+        {
+            _advOpen = !_advOpen;
+            _advPanel.Visibility = _advOpen ? Visibility.Visible : Visibility.Collapsed;
+            _advToggle.Text = _advOpen ? "▾ Advanced" : "▸ Advanced";
+        }
+        private bool _advOpen;
+
+        private static int AddRow(Grid g, int r, string label, FrameworkElement c)
+        {
+            g.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+            var l = new TextBlock
+            {
+                Text = label,
+                Foreground = Brushes.Gray,
+                VerticalAlignment = VerticalAlignment.Center,
+                HorizontalAlignment = HorizontalAlignment.Right,
+                Margin = new Thickness(0, 4, 10, 4)
+            };
+            c.Margin = new Thickness(0, 4, 0, 4);
+            Grid.SetRow(l, r); Grid.SetColumn(l, 0);
+            Grid.SetRow(c, r); Grid.SetColumn(c, 1);
+            g.Children.Add(l);
+            g.Children.Add(c);
+            return r + 1;
+        }
+    }
+
     public class MainWindow : Window
     {
         [System.Runtime.InteropServices.DllImport("user32.dll")]
@@ -512,22 +775,6 @@ namespace RdpTabsV2
             Margin = new Thickness(8, 4, 8, 4)
         };
         private readonly List<Session> _sessions = new List<Session>();
-        private readonly ComboBox _recent = new ComboBox
-        {
-            Width = 175,
-            Margin = new Thickness(4),
-            VerticalAlignment = VerticalAlignment.Center
-        };
-        private readonly List<HistoryStore.Entry> _recentEntries = new List<HistoryStore.Entry>();
-        private readonly TextBox _server = new TextBox { Width = 140, Margin = new Thickness(4, 4, 4, 4) };
-        private readonly TextBox _user = new TextBox { Width = 110, Margin = new Thickness(4, 4, 4, 4) };
-        private readonly TextBox _pass = new TextBox { Width = 110, Margin = new Thickness(4, 4, 4, 4) };
-        private readonly CheckBox _save = new CheckBox
-        {
-            Content = "save pwd",
-            Margin = new Thickness(4),
-            VerticalAlignment = VerticalAlignment.Center
-        };
         private readonly TextBlock _status = new TextBlock
         {
             Margin = new Thickness(8, 3, 8, 3),
@@ -550,7 +797,7 @@ namespace RdpTabsV2
         public MainWindow()
         {
             string ver = System.Reflection.Assembly.GetExecutingAssembly().GetName().Version.ToString();
-            Title = "RdpTabs v2 (M1) " + ver;
+            Title = "RdpTabs v2 " + ver;
             Width = 1260;
             Height = 700;
             Background = new SolidColorBrush(Color.FromRgb(0xfa, 0xfa, 0xfa));
@@ -562,53 +809,15 @@ namespace RdpTabsV2
                 Orientation = Orientation.Horizontal,
                 Margin = new Thickness(8)
             };
-            var recentEntries = HistoryStore.Load();
-            foreach (HistoryStore.Entry e in recentEntries)
-            {
-                _recentEntries.Add(e);
-                _recent.Items.Add(e.Server + (string.IsNullOrEmpty(e.User) ? "" : "  ·  " + e.User));
-            }
-            if (_recentEntries.Count > 0) _recent.SelectedIndex = 0;   // preselect before wiring: no ctor-time fire
-            _recent.SelectionChanged += delegate { FillRecent(); };
-            _tool.Children.Add(new TextBlock
-            {
-                Text = "recent",
-                VerticalAlignment = VerticalAlignment.Center,
-                Foreground = Brushes.Gray
-            });
-            _tool.Children.Add(_recent);
-            _tool.Children.Add(new TextBlock
-            {
-                Text = "server",
-                VerticalAlignment = VerticalAlignment.Center,
-                Foreground = Brushes.Gray
-            });
-            _tool.Children.Add(_server);
-            _tool.Children.Add(new TextBlock
-            {
-                Text = "user",
-                VerticalAlignment = VerticalAlignment.Center,
-                Foreground = Brushes.Gray
-            });
-            _tool.Children.Add(_user);
-            _tool.Children.Add(new TextBlock
-            {
-                Text = "password",
-                VerticalAlignment = VerticalAlignment.Center,
-                Foreground = Brushes.Gray
-            });
-            _pass.FontFamily = new FontFamily("Consolas");
-            _tool.Children.Add(_pass);
-            _tool.Children.Add(_save);
-            var add = new Button { Content = "New session (connect)", Padding = new Thickness(10, 4, 10, 4), Margin = new Thickness(4) };
-            add.Click += delegate { AddSessionFromToolbar(); };
+            var add = new Button { Content = "New session", Padding = new Thickness(10, 4, 10, 4), Margin = new Thickness(4) };
+            add.Click += delegate { OpenConnect(); };
             _tool.Children.Add(add);
             var fs = new Button { Content = "Toggle fullscreen", Padding = new Thickness(10, 4, 10, 4), Margin = new Thickness(4) };
             fs.Click += delegate { ToggleFullscreen(); };
             _tool.Children.Add(fs);
             var hint = new TextBlock
             {
-                Text = "M1: full pipeline (config/history/credman/events) — dialog lands in M2",
+                Text = "M2: real connect dialog in place — start page lands next",
                 VerticalAlignment = VerticalAlignment.Center,
                 Margin = new Thickness(12, 0, 0, 0),
                 Foreground = Brushes.Gray
@@ -659,30 +868,6 @@ namespace RdpTabsV2
             { Log.W("mousedown on " + e.OriginalSource.GetType().Name); };
         }
 
-        // recent pick: fill the three boxes (password via the store's DPAPI
-        // blob, with the Credential Manager as fallback — v1 FillFromRecent)
-        private void FillRecent()
-        {
-            if (_recent.SelectedIndex < 0 || _recent.SelectedIndex >= _recentEntries.Count) return;
-            HistoryStore.Entry e = _recentEntries[_recent.SelectedIndex];
-            _server.Text = e.Server;
-            _user.Text = e.User;
-            string pwd = HistoryStore.Decrypt(e.ProtectedPassword);
-            if (string.IsNullOrEmpty(pwd))
-            {
-                CredManStore.Credentials cc = CredManStore.Get(e.Server);   // credman first, DPAPI is the fallback
-                if (cc != null)
-                {
-                    pwd = cc.Password;
-                    if (_user.Text.Trim().Length == 0 && !string.IsNullOrEmpty(cc.User)) _user.Text = cc.User;
-                }
-            }
-            _pass.Text = pwd ?? "";
-            _save.IsChecked = pwd != null;
-            SessionConfig c = SessionConfig.Parse(e.Config);
-            Log.W("recent pick '" + e.Server + "' config: " + c.Serialize());
-        }
-
         private static string Describe(object o)
         {
             FrameworkElement fe = o as FrameworkElement;
@@ -717,41 +902,41 @@ namespace RdpTabsV2
             return new SessionConfig();
         }
 
-        private void AddSessionFromToolbar()
+        // v1 OpenConnect semantic: modal dialog, dedupe to the open session,
+        // credman prefill/save, per-server config from the dialog
+        private void OpenConnect()
         {
-            string server = _server.Text.Trim();
-            if (server.Length == 0) { Log.W("server required"); return; }
-            Session open = FindOpenSessionByServer(server);
+            var dlg = new ConnectDialog(null, null, null, null);
+            dlg.Owner = this;
+            if (dlg.ShowDialog() != true) return;
+            if (dlg.Server.Length == 0) return;
+            Session open = FindOpenSessionByServer(dlg.Server);
             if (open != null)
             {
                 ShowSession(open);
                 Activate();
-                Log.W("session for '" + server + "' already open, switched to it");
+                Log.W("session for '" + dlg.Server + "' already open, switched to it");
                 return;
             }
             // empty password box: try the Credential Manager (seeds via
             // a previous save or cmdkey /generic:TERMSRV/<host>)
             CredManStore.Credentials cc = null;
-            string pwd = _pass.Text;
+            string pwd = dlg.Password;
             if (pwd.Length == 0)
             {
-                cc = CredManStore.Get(server);
+                cc = CredManStore.Get(dlg.Server);
                 if (cc != null)
                 {
                     pwd = cc.Password;
-                    Log.W("password from credential manager for '" + server + "'");
+                    Log.W("password from credential manager for '" + dlg.Server + "'");
                 }
             }
-            string connectUser = _user.Text.Trim();
+            string connectUser = dlg.UserName;
             if (connectUser.Length == 0 && cc != null && !string.IsNullOrEmpty(cc.User)) connectUser = cc.User;
-            bool save = _save.IsChecked == true;
-            // Save checkbox writes the Credential Manager (the DPAPI column is
-            // retired for this server once credman holds it; a failed write
-            // keeps the column intact) — v1 OpenConnect semantic
             bool savedToCredman = false;
-            if (save)
-                savedToCredman = CredManStore.Set(server, connectUser, pwd);
-            AddSession(server, connectUser, pwd, "", save, LoadConfigFor(server), savedToCredman || cc != null);
+            if (dlg.SavePassword)
+                savedToCredman = CredManStore.Set(dlg.Server, dlg.UserName, dlg.Password);
+            AddSession(dlg.Server, connectUser, pwd, dlg.Domain, dlg.SavePassword, dlg.Config, savedToCredman || cc != null);
         }
 
         private Session FindOpenSessionByServer(string server)
