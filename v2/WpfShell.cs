@@ -428,6 +428,19 @@ namespace RdpTabsV2
         public WinForms.Timer ResizeTimer;
     }
 
+    // v2 theme: the v1 UiTheme language translated to WPF brushes — white
+    // surface, near-black ink, hairline dividers, one accent (#0F6CBD).
+    internal static class Theme
+    {
+        public static readonly Brush Surface = new SolidColorBrush(Color.FromRgb(0xfa, 0xfa, 0xfa));
+        public static readonly Brush Ink = new SolidColorBrush(Color.FromRgb(0x1b, 0x1b, 0x1b));
+        public static readonly Brush InkDim = new SolidColorBrush(Color.FromRgb(0x60, 0x60, 0x60));
+        public static readonly Brush Hairline = new SolidColorBrush(Color.FromRgb(0xe5, 0xe5, 0xe5));
+        public static readonly Brush TextBoxBorder = new SolidColorBrush(Color.FromRgb(0xd9, 0xd9, 0xd9));
+        public static readonly Brush Accent = new SolidColorBrush(Color.FromRgb(0x0F, 0x6C, 0xBD));
+        public static readonly Brush RowHover = new SolidColorBrush(Color.FromRgb(0xe9, 0xf1, 0xfa));
+    }
+
     public sealed class BarChip
     {
         public string Name;
@@ -783,6 +796,12 @@ namespace RdpTabsV2
             row = AddRow(grid, row, "User name", _user);
             row = AddRow(grid, row, "Password", _pass);
             row = AddRow(grid, row, "Domain", _domain);
+            // hairline rest-state borders (v1 TextBox look; the focus accent
+            // needs a template restyle — deferred to M4 polish)
+            _server.BorderBrush = Theme.TextBoxBorder;
+            _user.BorderBrush = Theme.TextBoxBorder;
+            _pass.BorderBrush = Theme.TextBoxBorder;
+            _domain.BorderBrush = Theme.TextBoxBorder;
 
             // hint row
             grid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
@@ -1030,27 +1049,40 @@ namespace RdpTabsV2
                 Orientation = Orientation.Horizontal,
                 Margin = new Thickness(8)
             };
-            var add = new Button { Content = "New session", Padding = new Thickness(10, 4, 10, 4), Margin = new Thickness(4) };
+            var add = new Button
+            {
+                Content = "New session",
+                Padding = new Thickness(14, 5, 14, 5),
+                Margin = new Thickness(4),
+                Background = Theme.Accent,
+                Foreground = Brushes.White,
+                BorderThickness = new Thickness(0),
+                Cursor = Cursors.Hand
+            };
             add.Click += delegate { OpenConnect(); };
             _tool.Children.Add(add);
-            var fs = new Button { Content = "Toggle fullscreen", Padding = new Thickness(10, 4, 10, 4), Margin = new Thickness(4) };
+            var fs = new Button
+            {
+                Content = "Toggle fullscreen",
+                Padding = new Thickness(14, 5, 14, 5),
+                Margin = new Thickness(4),
+                Background = Brushes.White,
+                Foreground = Theme.Ink,
+                BorderBrush = Theme.Hairline,
+                BorderThickness = new Thickness(1),
+                Cursor = Cursors.Hand
+            };
             fs.Click += delegate { ToggleFullscreen(); };
             _tool.Children.Add(fs);
-            var hint = new TextBlock
-            {
-                Text = "M2: real connect dialog in place — start page lands next",
-                VerticalAlignment = VerticalAlignment.Center,
-                Margin = new Thickness(12, 0, 0, 0),
-                Foreground = Brushes.Gray
-            };
-            _tool.Children.Add(hint);
             DockPanel.SetDock(_tool, Dock.Top);
             root.Children.Add(_tool);
 
             // session tab strip
             _head = new Border
             {
-                Background = new SolidColorBrush(Color.FromRgb(0xef, 0xef, 0xef)),
+                Background = Theme.Surface,
+                BorderBrush = Theme.Hairline,
+                BorderThickness = new Thickness(0, 0, 0, 1),
                 Child = _tabStrip
             };
             DockPanel.SetDock(_head, Dock.Top);
@@ -1059,7 +1091,9 @@ namespace RdpTabsV2
             // status bar
             _statusBorder = new Border
             {
-                Background = new SolidColorBrush(Color.FromRgb(0xef, 0xef, 0xef)),
+                Background = Theme.Surface,
+                BorderBrush = Theme.Hairline,
+                BorderThickness = new Thickness(0, 1, 0, 0),
                 Child = _status
             };
             DockPanel.SetDock(_statusBorder, Dock.Bottom);
@@ -1081,7 +1115,7 @@ namespace RdpTabsV2
                 FontSize = 18,
                 FontWeight = FontWeights.SemiBold,
                 Margin = new Thickness(0, 0, 0, 12),
-                Foreground = new SolidColorBrush(Color.FromRgb(0x1b, 0x1b, 0x1b))
+                Foreground = Theme.Ink
             });
             _startPage.Children.Add(_startRows);
             RefreshStartPage();
@@ -1268,6 +1302,8 @@ namespace RdpTabsV2
                     Margin = new Thickness(0, 0, 0, 6),
                     CornerRadius = new CornerRadius(6),
                     Background = Brushes.White,
+                    BorderBrush = Theme.Hairline,
+                    BorderThickness = new Thickness(1),
                     Cursor = Cursors.Hand
                 };
                 var g = new Grid();
