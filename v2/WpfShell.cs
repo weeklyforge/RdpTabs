@@ -435,24 +435,31 @@ namespace RdpTabsV2
         public bool Active;
     }
 
-    // Fullscreen connection bar (M3): a dark strip floating at the monitor
-    // top — session chips (click to switch, right-click to close), a pin
-    // toggle (unpinned auto-hides to a sliver), minimize and exit-fullscreen.
-    // Separate always-on-top HWND (airspace, knowledge note §九-1); topmost
-    // follows the foreground with native no-activate re-asserts (§九-2/3).
-    internal sealed class ConnectionBarForm : WinForms.Form
+    // Fullscreen connection bar (M3/M4): a translucent rounded strip floating
+    // at the monitor top. WPF gives per-pixel alpha and rounded corners
+    // natively — what v1 needed UpdateLayeredWindow for (knowledge note §七).
+    // Focusable=false + ShowActivated=false reproduce v1's WS_EX_NOACTIVATE:
+    // the bar never steals keyboard focus from the session. Separate topmost
+    // HWND (airspace §九-1); topmost follows the foreground with native
+    // re-asserts (§九-2/3).
+    internal sealed class ConnectionBarWindow : Window
     {
         public Action ExitFullscreenRequested;
         public Action MinimizeRequested;
         public Func<bool> MainActive;
+        public Func<bool> MainVisible;
         public Action<string> SwitchRequested;
         public Action<string> CloseSessionRequested;
         private bool _nativeTop;
         private bool _pinned = true;
+        private bool _mouseOver;
         private readonly int _fullHeight = 34;
-        private readonly int _sliverHeight = 6;
-        private readonly SD.Rectangle _monitor;
-        private readonly WinForms.Panel _chipPanel = new WinForms.Panel { Dock = WinForms.DockStyle.Fill };
+        private readonly int _sliverHeight = 8;
+        private SD.Rectangle _monitor = SD.Rectangle.Empty;
+        private double _dpiM = 1.0;
+        private readonly StackPanel _chipPanel = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+        private Border _pinChip;
+        private TextBlock _pinText;
 
         [System.Runtime.InteropServices.DllImport("user32.dll")]
         private static extern bool SetWindowPos(IntPtr hWnd, IntPtr a, int x, int y, int cx, int cy, uint flags);
@@ -460,112 +467,178 @@ namespace RdpTabsV2
         private static readonly IntPtr HwndNotopmost = new IntPtr(-2);
         private const uint SwpNoActivate = 0x10, SwpNoSize = 0x1, SwpNoMove = 0x2, SwpNoZorder = 0x4;
 
-        public ConnectionBarForm(SD.Rectangle monitor)
+        private static readonly Brush ChipIdle = new SolidColorBrush(Color.FromArgb(160, 34, 34, 34));
+        private static readonly Brush ChipHover = new SolidColorBrush(Color.FromArgb(200, 66, 66, 66));
+        private static readonly Brush ChipActive = new SolidColorBrush(Color.FromArgb(230, 84, 84, 84));
+
+        public ConnectionBarWindow(SD.Rectangle monitor)
         {
             _monitor = monitor;
-            FormBorderStyle = WinForms.FormBorderStyle.None;
+            WindowStyle = WindowStyle.None;
+            AllowsTransparency = true;
+            Background = Brushes.Transparent;
+            ResizeMode = ResizeMode.NoResize;
+            ShowActivated = false;   // v1 NOACTIVATE: showing must not steal focus
             ShowInTaskbar = false;
-            StartPosition = WinForms.FormStartPosition.Manual;
-            Width = Math.Min(900, monitor.Width * 60 / 100);
-            Height = _fullHeight;
-            BackColor = SD.Color.FromArgb(16, 16, 16);
-            Controls.Add(_chipPanel);
+            Focusable = false;
 
-            var ctrl = new WinForms.Panel { Dock = WinForms.DockStyle.Right, Width = 158, BackColor = BackColor };
-            var pin = MakeCtrl("Pin", null);
-            pin.Click += delegate { _pinned = !_pinned; pin.Text = _pinned ? "Pin" : "Auto"; };
-            var min = MakeCtrl("—", delegate { if (MinimizeRequested != null) MinimizeRequested(); });
-            var exit = MakeCtrl("Exit", delegate { if (ExitFullscreenRequested != null) ExitFullscreenRequested(); });
-            ctrl.Controls.Add(pin);
-            ctrl.Controls.Add(min);
-            ctrl.Controls.Add(exit);
-            pin.Location = new SD.Point(4, 5);
-            min.Location = new SD.Point(pin.Right + 4, 5);
-            exit.Location = new SD.Point(min.Right + 4, 5);
-            ctrl.Width = exit.Right + 4;
-            Controls.Add(ctrl);
+            var ctrl = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+            _pinChip = MakeChip("Pin", false, delegate { TogglePin(); }, null);
+            ctrl.Children.Add(_pinChip);
+            _pinText = (TextBlock)_pinChip.Child;
+            ctrl.Children.Add(MakeChip("—", false, delegate { if (MinimizeRequested != null) MinimizeRequested(); }, null));
+            ctrl.Children.Add(MakeChip("Exit", false, delegate { if (ExitFullscreenRequested != null) ExitFullscreenRequested(); }, null));
+
+            var barPanel = new DockPanel { LastChildFill = true };
+            DockPanel.SetDock(ctrl, Dock.Right);
+            barPanel.Children.Add(ctrl);
+            barPanel.Children.Add(_chipPanel);
+
+            var root = new Border
+            {
+                CornerRadius = new CornerRadius(8),
+                Background = new SolidColorBrush(Color.FromArgb(170, 16, 16, 16)),   // v1 alpha 170
+                Padding = new Thickness(12, 4, 12, 4),
+                Child = barPanel
+            };
+            root.MouseLeftButtonDown += delegate { try { DragMove(); } catch { } };
+            root.MouseEnter += delegate { _mouseOver = true; };
+            root.MouseLeave += delegate { _mouseOver = false; };
+            Content = root;
 
             // 250ms ticker: topmost per foreground + auto-hide geometry
             var ticker = new WinForms.Timer { Interval = 250 };
             ticker.Tick += delegate
             {
-                bool over = Bounds.Contains(WinForms.Cursor.Position);
-                bool barActive = WinForms.Form.ActiveForm == this;
-                bool top = over || barActive || (MainActive != null && MainActive());
-                int targetH = _fullHeight;
+                // the main window minimized or hidden takes the bar with it
+                bool mainVisible = MainVisible != null && MainVisible();
+                if (!mainVisible)
+                {
+                    if (IsVisible) Hide();
+                    SetNativeTop(false);
+                    return;
+                }
+                if (!IsVisible) Show();
+                bool top = _mouseOver || IsActive || (MainActive != null && MainActive());
+                int targetH = _pinned ? _fullHeight : _sliverHeight;
                 if (!_pinned)
                 {
-                    targetH = (WinForms.Cursor.Position.Y - Location.Y < 26) ? _fullHeight : _sliverHeight;
-                    top = top && targetH == _fullHeight;
+                    // unpinned: expand when the cursor hovers the bar or
+                    // brushes the top edge, collapse to a sliver otherwise
+                    bool near = _mouseOver || (WinForms.Cursor.Position.Y - _monitor.Top < 40);
+                    targetH = near ? _fullHeight : _sliverHeight;
+                    top = top && near;
                 }
-                if (Height != targetH)
-                    SetWindowPos(Handle, IntPtr.Zero, Location.X, _monitor.Top, Width, targetH,
-                        SwpNoActivate | SwpNoZorder);
-                SetNativeTop(top);
+                Height = targetH;
+                // re-assert EVERY tick while top: the session surface raises
+                // itself above topmost floats on focus/activation — a cached
+                // flag would leave the bar buried behind it (§九-2). The
+                // z-order MUST apply here (no SwpNoZorder): the whole point
+                // of this call is to re-raise above the session surface.
+                IntPtr h = HwndSourceHandle();
+                if (h == IntPtr.Zero) return;
+                if (top)
+                    SetWindowPos(h, HwndTopmost, 0, 0, 0, 0,
+                        SwpNoActivate | SwpNoSize | SwpNoMove);
+                else if (_nativeTop)
+                    SetWindowPos(h, HwndNotopmost, 0, 0, 0, 0,
+                        SwpNoActivate | SwpNoSize | SwpNoMove | SwpNoZorder);
+                _nativeTop = top;
             };
             ticker.Start();
         }
 
-        private WinForms.Button MakeCtrl(string text, Action click)
+        private void TogglePin()
         {
-            var b = new WinForms.Button
+            _pinned = !_pinned;
+            _pinText.Text = _pinned ? "Pin" : "Auto";
+        }
+
+        // a rounded chip: click + optional right-click; hover lightens it
+        private Border MakeChip(string text, bool active, Action click, Action rightClick)
+        {
+            var tb = new TextBlock { Text = text };
+            var b = new Border
             {
-                Text = text,
-                AutoSize = true,
-                FlatStyle = WinForms.FlatStyle.Flat,
-                BackColor = SD.Color.FromArgb(16, 16, 16),
-                ForeColor = SD.Color.FromArgb(220, 220, 220),
-                FlatAppearance = { BorderSize = 0 },
-                Cursor = WinForms.Cursors.Hand
+                CornerRadius = new CornerRadius(10),
+                Background = active ? ChipActive : ChipIdle,
+                Padding = new Thickness(10, 3, 10, 3),
+                Margin = new Thickness(0, 0, 6, 0),
+                Cursor = Cursors.Hand,
+                Child = tb
             };
-            b.Click += delegate { click(); };
+            b.MouseLeftButtonDown += delegate(object s2, MouseButtonEventArgs e2)
+            {
+                if (click != null) { click(); e2.Handled = true; }
+            };
+            if (rightClick != null)
+                b.MouseRightButtonDown += delegate(object s2, MouseButtonEventArgs e2)
+                { rightClick(); e2.Handled = true; };
+            b.MouseEnter += delegate { if (!active) b.Background = ChipHover; };
+            b.MouseLeave += delegate { b.Background = active ? ChipActive : ChipIdle; };
             return b;
         }
 
-        public void PlaceAt(SD.Rectangle monitor)
+        // physical-pixel monitor rect + the window's DPI transform → DIPs
+        public void PlaceAt(SD.Rectangle monitor, double dpiM)
         {
-            Width = Math.Min(900, monitor.Width * 60 / 100);
-            Height = _fullHeight;
-            Location = new SD.Point(monitor.Left + (monitor.Width - Width) / 2, monitor.Top);
+            _monitor = monitor;
+            _dpiM = dpiM;
+            Width = Math.Min(900, monitor.Width * 60 / 100) / dpiM;
+            Left = monitor.Left / dpiM;
+            Top = monitor.Top / dpiM;
+            Height = _pinned ? _fullHeight : _sliverHeight;
         }
 
         public void SetChips(List<BarChip> chips)
         {
-            _chipPanel.Controls.Clear();
-            int x = 8;
+            _chipPanel.Children.Clear();
             foreach (BarChip c in chips)
             {
-                var b = new WinForms.Button
+                var tb = new TextBlock();
+                tb.Inlines.Add(new System.Windows.Documents.Run(c.Live ? "● " : "○ ")
                 {
-                    Text = (c.Live ? "● " : "○ ") + c.Name,
-                    AutoSize = true,
-                    FlatStyle = WinForms.FlatStyle.Flat,
-                    BackColor = c.Active ? SD.Color.FromArgb(84, 84, 84) : SD.Color.FromArgb(34, 34, 34),
-                    ForeColor = c.Active ? SD.Color.White : SD.Color.FromArgb(200, 200, 200),
-                    FlatAppearance = { BorderSize = 0 },
-                    Cursor = WinForms.Cursors.Hand,
-                    Location = new SD.Point(x, 4),
-                    Tag = c
+                    Foreground = new SolidColorBrush(c.Live ? Color.FromRgb(0x7A, 0xC8, 0x5A) : Color.FromRgb(0x99, 0x99, 0x99))
+                });
+                tb.Inlines.Add(c.Name);
+                var b = new Border
+                {
+                    CornerRadius = new CornerRadius(10),
+                    Background = c.Active ? ChipActive : ChipIdle,
+                    Padding = new Thickness(10, 3, 10, 3),
+                    Margin = new Thickness(0, 0, 6, 0),
+                    Cursor = Cursors.Hand,
+                    Child = tb
                 };
                 BarChip chip = c;
-                b.Click += delegate { if (SwitchRequested != null) SwitchRequested(chip.Name); };
-                b.MouseUp += delegate(object s2, WinForms.MouseEventArgs e2)
+                b.MouseLeftButtonDown += delegate(object s2, MouseButtonEventArgs e2)
                 {
-                    if (e2.Button == WinForms.MouseButtons.Right && CloseSessionRequested != null)
-                        CloseSessionRequested(chip.Name);
+                    if (SwitchRequested != null) { SwitchRequested(chip.Name); e2.Handled = true; }
                 };
-                _chipPanel.Controls.Add(b);
-                x += b.Width + 6;
+                b.MouseRightButtonDown += delegate(object s2, MouseButtonEventArgs e2)
+                {
+                    if (CloseSessionRequested != null) { CloseSessionRequested(chip.Name); e2.Handled = true; }
+                };
+                b.MouseEnter += delegate { if (!c.Active) b.Background = ChipHover; };
+                b.MouseLeave += delegate { b.Background = c.Active ? ChipActive : ChipIdle; };
+                _chipPanel.Children.Add(b);
             }
+        }
+
+        private IntPtr HwndSourceHandle()
+        {
+            var src = (System.Windows.Interop.HwndSource)PresentationSource.FromVisual(this);
+            return src == null ? IntPtr.Zero : src.Handle;
         }
 
         // topmost WITHOUT activation (the managed TopMost setter would steal
         // the foreground from the session — §九-2)
         public void SetNativeTop(bool top)
         {
-            if (_nativeTop == top || !IsHandleCreated) return;
+            IntPtr h = HwndSourceHandle();
+            if (h == IntPtr.Zero || _nativeTop == top) return;
             _nativeTop = top;
-            SetWindowPos(Handle, top ? HwndTopmost : HwndNotopmost, 0, 0, 0, 0,
+            SetWindowPos(h, top ? HwndTopmost : HwndNotopmost, 0, 0, 0, 0,
                 SwpNoActivate | SwpNoSize | SwpNoMove);
         }
     }
@@ -870,7 +943,7 @@ namespace RdpTabsV2
         private StackPanel _tool;
         private Border _head;
         private Border _statusBorder;
-        private ConnectionBarForm _bar;
+        private ConnectionBarWindow _bar;
         private WinForms.NotifyIcon _tray;
         private bool _forceExit;
         private DateTime _lastEsc = DateTime.MinValue;
@@ -1638,10 +1711,11 @@ namespace RdpTabsV2
                 // the Activated/Deactivated handlers gate it afterwards
                 Topmost = true;
                 Log.W("fullscreen ON: monitor " + scr.DeviceName + " " + scr.Bounds.Width + "x" + scr.Bounds.Height + " dpiXf=" + m.ToString("F2"));
-                _bar = new ConnectionBarForm(scr.Bounds);
+                _bar = new ConnectionBarWindow(scr.Bounds);
                 _bar.ExitFullscreenRequested = delegate { if (_fullscreen) ToggleFullscreen(); };
                 _bar.MinimizeRequested = delegate { WindowState = WindowState.Minimized; };
                 _bar.MainActive = delegate { return IsActive; };
+                _bar.MainVisible = delegate { return IsVisible && WindowState != WindowState.Minimized; };
                 _bar.SwitchRequested = delegate(string srv)
                 {
                     Session t = FindOpenSessionByServer(srv);
@@ -1653,10 +1727,10 @@ namespace RdpTabsV2
                     if (t != null) CloseSession(t);
                 };
                 RefreshBar();
-                _bar.PlaceAt(scr.Bounds);
+                _bar.PlaceAt(scr.Bounds, m);
                 _bar.Show();
-                _bar.SetNativeTop(true);
-                Activate();   // hand the foreground back: bar.Show() steals it, the RDP must keep it
+                Activate();   // hand the foreground back: bar.Show() steals it...
+                _bar.SetNativeTop(true);   // ...then raise the bar above the session again
             }
             else
             {
@@ -1667,7 +1741,7 @@ namespace RdpTabsV2
                 _tool.Visibility = Visibility.Visible;
                 _head.Visibility = Visibility.Visible;
                 _statusBorder.Visibility = Visibility.Visible;
-                if (_bar != null) { _bar.Close(); _bar.Dispose(); _bar = null; }
+                if (_bar != null) { _bar.Close(); _bar = null; }
                 Log.W("fullscreen OFF");
             }
         }
