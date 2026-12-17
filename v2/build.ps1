@@ -21,6 +21,7 @@ $refWpf = @('PresentationFramework', 'PresentationCore', 'WindowsBase', 'System.
 $outPath = Join-Path $outDir 'RdpTabs.exe'
 $manifestPath = Join-Path $PSScriptRoot 'app.manifest'
 $sourcePath = Join-Path $PSScriptRoot 'WpfShell.cs'
+$iconPath = Join-Path $PSScriptRoot '..\app.ico'
 $versionCs = Join-Path $outDir 'Version.cs'
 Set-Content -Path $versionCs -Value "[assembly: System.Reflection.AssemblyVersion(`"$Version`")]"
 $cscArgs = @(
@@ -37,6 +38,7 @@ $cscArgs = @(
     '/r:Microsoft.CSharp.dll'
 ) + $refWpf + @(
     ('/win32manifest:' + $manifestPath),
+    ('/win32icon:' + $iconPath),
     $versionCs,
     $sourcePath
 )

@@ -428,55 +428,139 @@ namespace RdpTabsV2
         public WinForms.Timer ResizeTimer;
     }
 
-    // Minimal mstsc-style connection bar stand-in. It MUST be a separate
-    // always-on-top HWND: WPF elements cannot overlay the hosted RDP
-    // (airspace — knowledge note §九-1), so the product's separate-window
-    // connection bar architecture carries over to a WPF shell unchanged.
-    internal sealed class ExitBarForm : WinForms.Form
+    public sealed class BarChip
     {
-        public Action ExitRequested;
-        // the spike main window's IsActive, wired by the owner
+        public string Name;
+        public bool Live;
+        public bool Active;
+    }
+
+    // Fullscreen connection bar (M3): a dark strip floating at the monitor
+    // top — session chips (click to switch, right-click to close), a pin
+    // toggle (unpinned auto-hides to a sliver), minimize and exit-fullscreen.
+    // Separate always-on-top HWND (airspace, knowledge note §九-1); topmost
+    // follows the foreground with native no-activate re-asserts (§九-2/3).
+    internal sealed class ConnectionBarForm : WinForms.Form
+    {
+        public Action ExitFullscreenRequested;
+        public Action MinimizeRequested;
         public Func<bool> MainActive;
+        public Action<string> SwitchRequested;
+        public Action<string> CloseSessionRequested;
         private bool _nativeTop;
+        private bool _pinned = true;
+        private readonly int _fullHeight = 34;
+        private readonly int _sliverHeight = 6;
+        private readonly SD.Rectangle _monitor;
+        private readonly WinForms.Panel _chipPanel = new WinForms.Panel { Dock = WinForms.DockStyle.Fill };
 
         [System.Runtime.InteropServices.DllImport("user32.dll")]
         private static extern bool SetWindowPos(IntPtr hWnd, IntPtr a, int x, int y, int cx, int cy, uint flags);
         private static readonly IntPtr HwndTopmost = new IntPtr(-1);
         private static readonly IntPtr HwndNotopmost = new IntPtr(-2);
-        private const uint SwpNoActivate = 0x10, SwpNoSize = 0x1, SwpNoMove = 0x2;
+        private const uint SwpNoActivate = 0x10, SwpNoSize = 0x1, SwpNoMove = 0x2, SwpNoZorder = 0x4;
 
-        public ExitBarForm()
+        public ConnectionBarForm(SD.Rectangle monitor)
         {
+            _monitor = monitor;
             FormBorderStyle = WinForms.FormBorderStyle.None;
             ShowInTaskbar = false;
             StartPosition = WinForms.FormStartPosition.Manual;
-            Size = new SD.Size(240, 30);
-            KeyPreview = true;
-            var btn = new WinForms.Button { Text = "Exit fullscreen (Esc)", Dock = WinForms.DockStyle.Fill };
-            btn.Click += delegate { if (ExitRequested != null) ExitRequested(); };
-            Controls.Add(btn);
-            KeyDown += delegate(object s, WinForms.KeyEventArgs e)
-            {
-                if (e.KeyCode == WinForms.Keys.Escape && ExitRequested != null) ExitRequested();
-            };
-            // the RDP session surface raises its own z-order above topmost
-            // floats when it takes focus (the product's connection bar fights
-            // the same war with its 250ms state machine) — re-assert, but
-            // ONLY while our app owns the foreground: when another app is
-            // active it must be able to cover us (product SetTopmost semantic)
-            var keepTop = new WinForms.Timer { Interval = 500 };
-            keepTop.Tick += delegate
+            Width = Math.Min(900, monitor.Width * 60 / 100);
+            Height = _fullHeight;
+            BackColor = SD.Color.FromArgb(16, 16, 16);
+            Controls.Add(_chipPanel);
+
+            var ctrl = new WinForms.Panel { Dock = WinForms.DockStyle.Right, Width = 158, BackColor = BackColor };
+            var pin = MakeCtrl("Pin", null);
+            pin.Click += delegate { _pinned = !_pinned; pin.Text = _pinned ? "Pin" : "Auto"; };
+            var min = MakeCtrl("—", delegate { if (MinimizeRequested != null) MinimizeRequested(); });
+            var exit = MakeCtrl("Exit", delegate { if (ExitFullscreenRequested != null) ExitFullscreenRequested(); });
+            ctrl.Controls.Add(pin);
+            ctrl.Controls.Add(min);
+            ctrl.Controls.Add(exit);
+            pin.Location = new SD.Point(4, 5);
+            min.Location = new SD.Point(pin.Right + 4, 5);
+            exit.Location = new SD.Point(min.Right + 4, 5);
+            ctrl.Width = exit.Right + 4;
+            Controls.Add(ctrl);
+
+            // 250ms ticker: topmost per foreground + auto-hide geometry
+            var ticker = new WinForms.Timer { Interval = 250 };
+            ticker.Tick += delegate
             {
                 bool over = Bounds.Contains(WinForms.Cursor.Position);
                 bool barActive = WinForms.Form.ActiveForm == this;
-                SetNativeTop(over || barActive || (MainActive != null && MainActive()));
+                bool top = over || barActive || (MainActive != null && MainActive());
+                int targetH = _fullHeight;
+                if (!_pinned)
+                {
+                    targetH = (WinForms.Cursor.Position.Y - Location.Y < 26) ? _fullHeight : _sliverHeight;
+                    top = top && targetH == _fullHeight;
+                }
+                if (Height != targetH)
+                    SetWindowPos(Handle, IntPtr.Zero, Location.X, _monitor.Top, Width, targetH,
+                        SwpNoActivate | SwpNoZorder);
+                SetNativeTop(top);
             };
-            keepTop.Start();
+            ticker.Start();
         }
 
-        // topmost WITHOUT activation. The managed TopMost setter goes through
-        // SetWindowPos without SWP_NOACTIVATE, so every transition steals the
-        // foreground from the RDP — the exact focus theft this spike chased.
+        private WinForms.Button MakeCtrl(string text, Action click)
+        {
+            var b = new WinForms.Button
+            {
+                Text = text,
+                AutoSize = true,
+                FlatStyle = WinForms.FlatStyle.Flat,
+                BackColor = SD.Color.FromArgb(16, 16, 16),
+                ForeColor = SD.Color.FromArgb(220, 220, 220),
+                FlatAppearance = { BorderSize = 0 },
+                Cursor = WinForms.Cursors.Hand
+            };
+            b.Click += delegate { click(); };
+            return b;
+        }
+
+        public void PlaceAt(SD.Rectangle monitor)
+        {
+            Width = Math.Min(900, monitor.Width * 60 / 100);
+            Height = _fullHeight;
+            Location = new SD.Point(monitor.Left + (monitor.Width - Width) / 2, monitor.Top);
+        }
+
+        public void SetChips(List<BarChip> chips)
+        {
+            _chipPanel.Controls.Clear();
+            int x = 8;
+            foreach (BarChip c in chips)
+            {
+                var b = new WinForms.Button
+                {
+                    Text = (c.Live ? "● " : "○ ") + c.Name,
+                    AutoSize = true,
+                    FlatStyle = WinForms.FlatStyle.Flat,
+                    BackColor = c.Active ? SD.Color.FromArgb(84, 84, 84) : SD.Color.FromArgb(34, 34, 34),
+                    ForeColor = c.Active ? SD.Color.White : SD.Color.FromArgb(200, 200, 200),
+                    FlatAppearance = { BorderSize = 0 },
+                    Cursor = WinForms.Cursors.Hand,
+                    Location = new SD.Point(x, 4),
+                    Tag = c
+                };
+                BarChip chip = c;
+                b.Click += delegate { if (SwitchRequested != null) SwitchRequested(chip.Name); };
+                b.MouseUp += delegate(object s2, WinForms.MouseEventArgs e2)
+                {
+                    if (e2.Button == WinForms.MouseButtons.Right && CloseSessionRequested != null)
+                        CloseSessionRequested(chip.Name);
+                };
+                _chipPanel.Controls.Add(b);
+                x += b.Width + 6;
+            }
+        }
+
+        // topmost WITHOUT activation (the managed TopMost setter would steal
+        // the foreground from the session — §九-2)
         public void SetNativeTop(bool top)
         {
             if (_nativeTop == top || !IsHandleCreated) return;
@@ -786,7 +870,9 @@ namespace RdpTabsV2
         private StackPanel _tool;
         private Border _head;
         private Border _statusBorder;
-        private ExitBarForm _exitBar;
+        private ConnectionBarForm _bar;
+        private WinForms.NotifyIcon _tray;
+        private bool _forceExit;
         private DateTime _lastEsc = DateTime.MinValue;
         private readonly StackPanel _startPage = new StackPanel { Margin = new Thickness(24) };
         private readonly StackPanel _startRows = new StackPanel();
@@ -893,6 +979,23 @@ namespace RdpTabsV2
             { Log.W("kbFocus lost " + Describe(e.OldFocus)); };
             PreviewMouseDown += delegate(object s, MouseButtonEventArgs e)
             { Log.W("mousedown on " + e.OriginalSource.GetType().Name); };
+
+            // resident tray icon (v1 semantic): left-click opens the app,
+            // menu has Open / Exit
+            _tray = new WinForms.NotifyIcon
+            {
+                Icon = SD.Icon.ExtractAssociatedIcon(System.Reflection.Assembly.GetExecutingAssembly().Location),
+                Text = "RdpTabs v2",
+                Visible = true
+            };
+            _tray.MouseClick += delegate(object s2, WinForms.MouseEventArgs e2)
+            {
+                if (e2.Button == WinForms.MouseButtons.Left) ShowFromTray();
+            };
+            var trayMenu = new WinForms.ContextMenuStrip();
+            trayMenu.Items.Add("Open", null, delegate { ShowFromTray(); });
+            trayMenu.Items.Add("Exit", null, delegate { _forceExit = true; Close(); });
+            _tray.ContextMenuStrip = trayMenu;
         }
 
         private static string Describe(object o)
@@ -1023,6 +1126,7 @@ namespace RdpTabsV2
             Log.W("session " + s.Name + " closed");
             if (_sessions.Count > 0) ShowSession(_sessions[_sessions.Count - 1]);
             UpdateShellState();
+            RefreshBar();
         }
 
         // start page rows: one card per history entry — avatar chip with a
@@ -1150,6 +1254,64 @@ namespace RdpTabsV2
             _startPage.Visibility = has ? Visibility.Collapsed : Visibility.Visible;
             _head.Visibility = has ? Visibility.Visible : Visibility.Collapsed;
             RefreshStartPage();
+            RefreshBar();
+        }
+
+        // rebuild the fullscreen bar's chips from the live session list
+        private void RefreshBar()
+        {
+            if (_bar == null) return;
+            var chips = new List<BarChip>();
+            foreach (Session s in _sessions)
+            {
+                bool live = false;
+                try { live = s.LoggedIn && (int)((dynamic)s.Ax.RawOcx).Connected == 1; } catch { }
+                chips.Add(new BarChip { Name = s.Server, Live = live, Active = s.Host.Visibility == Visibility.Visible });
+            }
+            _bar.SetChips(chips);
+        }
+
+        private void ShowFromTray()
+        {
+            if (!IsVisible) Show();
+            if (WindowState == WindowState.Minimized) WindowState = WindowState.Normal;
+            Activate();
+        }
+
+        // v1 FormClosing semantic: live sessions ask (disconnect+close / hide
+        // to tray / stay), idle sessions hide to tray instead of exiting
+        protected override void OnClosing(System.ComponentModel.CancelEventArgs e)
+        {
+            if (_forceExit)
+            {
+                if (_tray != null) { _tray.Visible = false; _tray.Dispose(); _tray = null; }
+                base.OnClosing(e);
+                return;
+            }
+            int live = 0;
+            foreach (Session s in _sessions)
+            {
+                try { if (s.LoggedIn && (int)((dynamic)s.Ax.RawOcx).Connected == 1) live++; } catch { }
+            }
+            if (live > 0)
+            {
+                var r = MessageBox.Show(this, live + " session(s) are connected.\n\nYes = disconnect and close\nNo = hide to tray\nCancel = stay",
+                    "Confirm exit", MessageBoxButton.YesNoCancel, MessageBoxImage.Question);
+                if (r == MessageBoxResult.Cancel) { e.Cancel = true; return; }
+                if (r == MessageBoxResult.No) { e.Cancel = true; Hide(); return; }
+                foreach (Session s in _sessions) { try { ((dynamic)s.Ax.RawOcx).Disconnect(); } catch { } }
+                if (_tray != null) { _tray.Visible = false; _tray.Dispose(); _tray = null; }
+                base.OnClosing(e);
+                return;
+            }
+            if (_sessions.Count > 0)
+            {
+                e.Cancel = true;
+                Hide();
+                return;
+            }
+            if (_tray != null) { _tray.Visible = false; _tray.Dispose(); _tray = null; }
+            base.OnClosing(e);
         }
 
         private void AddSession(string server, string user, string password, string domain, bool savePassword, SessionConfig cfg, bool clearDpapi)
@@ -1213,6 +1375,7 @@ namespace RdpTabsV2
             Log.W("session " + name + " created for '" + server + "' config: " + s.Config.Serialize());
             ShowSession(s);
             UpdateShellState();
+            RefreshBar();
 
             s.ResizeTimer = new WinForms.Timer { Interval = 300 };
             s.ResizeTimer.Tick += delegate { s.ResizeTimer.Stop(); UpdateRemoteSize(s); };
@@ -1242,6 +1405,7 @@ namespace RdpTabsV2
                 bt.Background = active ? Accent : Brushes.White;
                 bt.Foreground = active ? Brushes.White : Brushes.Black;
             }
+            RefreshBar();
         }
 
         // Everything the connection needs is configured BEFORE Connect (v1's
@@ -1474,12 +1638,24 @@ namespace RdpTabsV2
                 // the Activated/Deactivated handlers gate it afterwards
                 Topmost = true;
                 Log.W("fullscreen ON: monitor " + scr.DeviceName + " " + scr.Bounds.Width + "x" + scr.Bounds.Height + " dpiXf=" + m.ToString("F2"));
-                _exitBar = new ExitBarForm();
-                _exitBar.ExitRequested = delegate { if (_fullscreen) ToggleFullscreen(); };
-                _exitBar.MainActive = delegate { return IsActive; };
-                _exitBar.Location = new SD.Point(scr.Bounds.Left + (scr.Bounds.Width - _exitBar.Width) / 2, scr.Bounds.Top);
-                _exitBar.Show();
-                _exitBar.SetNativeTop(true);
+                _bar = new ConnectionBarForm(scr.Bounds);
+                _bar.ExitFullscreenRequested = delegate { if (_fullscreen) ToggleFullscreen(); };
+                _bar.MinimizeRequested = delegate { WindowState = WindowState.Minimized; };
+                _bar.MainActive = delegate { return IsActive; };
+                _bar.SwitchRequested = delegate(string srv)
+                {
+                    Session t = FindOpenSessionByServer(srv);
+                    if (t != null) { ShowSession(t); Activate(); }
+                };
+                _bar.CloseSessionRequested = delegate(string srv)
+                {
+                    Session t = FindOpenSessionByServer(srv);
+                    if (t != null) CloseSession(t);
+                };
+                RefreshBar();
+                _bar.PlaceAt(scr.Bounds);
+                _bar.Show();
+                _bar.SetNativeTop(true);
                 Activate();   // hand the foreground back: bar.Show() steals it, the RDP must keep it
             }
             else
@@ -1491,7 +1667,7 @@ namespace RdpTabsV2
                 _tool.Visibility = Visibility.Visible;
                 _head.Visibility = Visibility.Visible;
                 _statusBorder.Visibility = Visibility.Visible;
-                if (_exitBar != null) { _exitBar.Close(); _exitBar.Dispose(); _exitBar = null; }
+                if (_bar != null) { _bar.Close(); _bar.Dispose(); _bar = null; }
                 Log.W("fullscreen OFF");
             }
         }
