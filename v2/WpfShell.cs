@@ -635,16 +635,12 @@ namespace RdpTabsV2
                 bool nearTop = _mouseOver || (WinForms.Cursor.Position.Y - _monitor.Top < 40);
                 if (!mainActive)
                 {
-                    // another app owns the foreground: yield completely
-                    // (HWND_NOTOPMOST alone would still sit above the
-                    // foreground app — the native bar hides instead);
-                    // brushing the top edge peeks the bar back, non-activating
-                    if (nearTop)
-                    {
-                        if (!IsVisible) { Show(); SetNativeTop(true); }
-                        Height = _fullHeight;
-                    }
-                    else if (IsVisible) { Hide(); SetNativeTop(false); }
+                    // another app owns the foreground: the bar stays out of
+                    // the way completely — NO top-edge peek (measured
+                    // 2026-12-18: brushing top while working in a host app
+                    // popped the bar constantly, right where IME toolbars
+                    // live). Clicking back into the session restores it.
+                    if (IsVisible) { Hide(); SetNativeTop(false); }
                     return;
                 }
                 // session owns the foreground: bar rides above it
