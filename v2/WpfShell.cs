@@ -491,15 +491,20 @@ namespace RdpTabsV2
         public int LatencyMs = -1;
     }
 
-    // Fullscreen connection bar (mstsc-style, M4 restyle): a near-opaque
-    // subtly-gradient dark strip at the monitor top — session pills centered
-    // (multi-session switching), pin + connection-quality meter on the left,
-    // + / minimize / exit-fullscreen / close on the right (native button
-    // order, red close hover). WPF gives per-pixel alpha + rounded corners
-    // natively (v1 needed UpdateLayeredWindow, knowledge note §七);
-    // Focusable=false + ShowActivated=false reproduce v1's WS_EX_NOACTIVATE.
-    // Separate topmost HWND (airspace §九-1); topmost follows the foreground
-    // with native re-asserts (§九-2/3).
+    // Fullscreen connection bar (mstsc-style): a near-opaque subtly-gradient
+    // dark strip at the monitor top — session pills centered (multi-session
+    // switching), pin + connection-quality meter on the left, + / minimize /
+    // exit-fullscreen / close on the right (native button order, red close
+    // hover). WPF gives per-pixel alpha + rounded corners natively (v1
+    // needed UpdateLayeredWindow, knowledge note §七); Focusable=false +
+    // ShowActivated=false reproduce v1's WS_EX_NOACTIVATE. Separate topmost
+    // HWND (airspace §九-1); topmost follows the foreground with native
+    // re-asserts (§九-2/3).
+    //
+    // Flicker rule (measured 2026-12-18): pills and meter are NEVER rebuilt
+    // — state updates go through UpdatePill/SetActivePill/UpdateMeter which
+    // patch properties in place. Rebuilding WPF elements on every switch and
+    // every 3s latency probe made the bar flash.
     internal sealed class ConnectionBarWindow : Window
     {
         public Action ExitFullscreenRequested;   // □
@@ -534,6 +539,20 @@ namespace RdpTabsV2
         private TextBlock _pinGlyph;
         private WinForms.Timer _ticker;
         private bool _closed;
+        private string _hoverPill;
+
+        private sealed class PillRefs
+        {
+            public Border Border;
+            public System.Windows.Shapes.Ellipse Dot;
+            public TextBlock Name;
+            public bool Live;
+            public bool Active;
+            public int LatencyMs = -1;
+        }
+
+        private readonly Dictionary<string, PillRefs> _pills = new Dictionary<string, PillRefs>();
+        private readonly System.Windows.Shapes.Rectangle[] _meterBars = new System.Windows.Shapes.Rectangle[4];
 
         [System.Runtime.InteropServices.DllImport("user32.dll")]
         private static extern bool SetWindowPos(IntPtr hWnd, IntPtr a, int x, int y, int cx, int cy, uint flags);
@@ -575,7 +594,20 @@ namespace RdpTabsV2
             _pinChip = MakeGlyphPill("", "Pin (auto-hide: off)", false, delegate { TogglePin(); });
             _pinGlyph = (TextBlock)_pinChip.Child;
             left.Children.Add(_pinChip);
-            UpdateMeter(-1);
+            // meter bars are built once; updates only swap fills (flicker rule)
+            for (int i = 0; i < 4; i++)
+            {
+                _meterBars[i] = new System.Windows.Shapes.Rectangle
+                {
+                    Width = 3,
+                    Height = 4 + i * 3,
+                    VerticalAlignment = VerticalAlignment.Bottom,
+                    HorizontalAlignment = HorizontalAlignment.Left,
+                    Margin = new Thickness(i * 5, 0, 0, 0),
+                    Fill = MeterDim
+                };
+                _meterHost.Children.Add(_meterBars[i]);
+            }
             left.Children.Add(_meterHost);
 
             var right = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 0, 4, 0) };
@@ -714,50 +746,91 @@ namespace RdpTabsV2
             return b;
         }
 
-        // a compact session pill: live dot + name; click switches, right-click
-        // closes that session (the live-session confirm happens in CloseSession)
-        private FrameworkElement MakeSessionPill(BarChip c)
+        // create a session pill (idempotent). Visual state arrives via
+        // UpdatePill — creation never bakes live/active state in.
+        public void EnsurePill(string name)
         {
+            if (_pills.ContainsKey(name)) return;
             var dot = new System.Windows.Shapes.Ellipse
             {
                 Width = 6,
                 Height = 6,
-                Fill = c.Live ? DotLive : DotDead,
+                Fill = DotDead,
                 VerticalAlignment = VerticalAlignment.Center,
                 Margin = new Thickness(0, 0, 6, 0)
             };
-            var name = new TextBlock
+            var nm = new TextBlock
             {
-                Text = c.Name,
-                Foreground = c.Active ? InkBright : InkDim,
+                Text = name,
+                Foreground = InkDim,
                 VerticalAlignment = VerticalAlignment.Center
             };
             var rowPanel = new StackPanel { Orientation = Orientation.Horizontal };
             rowPanel.Children.Add(dot);
-            rowPanel.Children.Add(name);
+            rowPanel.Children.Add(nm);
             var b = new Border
             {
                 CornerRadius = new CornerRadius(10),
-                Background = c.Active ? PillActive : PillIdle,
+                Background = PillIdle,
                 Padding = new Thickness(9, 3, 9, 3),
                 Margin = new Thickness(0, 0, 4, 0),
                 Cursor = Cursors.Hand,
-                Child = rowPanel,
-                ToolTip = c.LatencyMs >= 0 ? (c.LatencyMs == 0 ? "<1ms" : c.LatencyMs + "ms") : (c.LatencyMs == -2 ? "probe failed" : null)
+                Child = rowPanel
             };
-            BarChip chip = c;
             b.MouseLeftButtonDown += delegate(object s2, MouseButtonEventArgs e2)
-            { if (SwitchRequested != null) { SwitchRequested(chip.Name); e2.Handled = true; } };
+            { if (SwitchRequested != null) { SwitchRequested(name); e2.Handled = true; } };
             b.MouseRightButtonDown += delegate(object s2, MouseButtonEventArgs e2)
-            { if (CloseSessionRequested != null) { CloseSessionRequested(chip.Name); e2.Handled = true; } };
-            b.MouseEnter += delegate { if (!c.Active) b.Background = PillHover; };
-            b.MouseLeave += delegate { b.Background = c.Active ? PillActive : PillIdle; };
-            return b;
+            { if (CloseSessionRequested != null) { CloseSessionRequested(name); e2.Handled = true; } };
+            b.MouseEnter += delegate { _hoverPill = name; UpdatePill(name, _pills[name].Live, _pills[name].Active, _pills[name].LatencyMs); };
+            b.MouseLeave += delegate { if (_hoverPill == name) _hoverPill = null; UpdatePill(name, _pills[name].Live, _pills[name].Active, _pills[name].LatencyMs); };
+            _pills[name] = new PillRefs { Border = b, Dot = dot, Name = nm };
+            _chipPanel.Children.Add(b);
+        }
+
+        public void RemovePill(string name)
+        {
+            PillRefs p;
+            if (_pills.TryGetValue(name, out p))
+            {
+                _chipPanel.Children.Remove(p.Border);
+                _pills.Remove(name);
+            }
+        }
+
+        // patch one pill's visual state in place — never rebuild
+        public void UpdatePill(string name, bool live, bool active, int latencyMs)
+        {
+            PillRefs p;
+            if (!_pills.TryGetValue(name, out p)) return;
+            p.Live = live;
+            p.Active = active;
+            p.LatencyMs = latencyMs;
+            bool hovered = _hoverPill == name;
+            p.Dot.Fill = live ? DotLive : DotDead;
+            p.Name.Foreground = active ? InkBright : InkDim;
+            p.Border.Background = active ? PillActive : (hovered ? PillHover : PillIdle);
+            System.Windows.Controls.ToolTipService.SetToolTip(p.Border,
+                latencyMs >= 0 ? (latencyMs == 0 ? "<1ms" : latencyMs + "ms") : (latencyMs == -2 ? "probe failed" : null));
+        }
+
+        // move the active highlight without touching the other pills
+        public void SetActivePill(string name)
+        {
+            foreach (KeyValuePair<string, PillRefs> kv in _pills)
+            {
+                bool active = kv.Key == name;
+                if (kv.Value.Active == active) continue;
+                kv.Value.Active = active;
+                bool hovered = _hoverPill == kv.Key;
+                kv.Value.Border.Background = active ? PillActive : (hovered ? PillHover : PillIdle);
+                kv.Value.Name.Foreground = active ? InkBright : InkDim;
+            }
         }
 
         // 4-bar connection-quality meter, v1's measured mapping:
-        // <20ms=4 bars, <50=3, <120=2, <300=1, worse/unknown=0
-        private FrameworkElement MakeMeter(int latencyMs)
+        // <20ms=4 bars, <50=3, <120=2, <300=1, worse/unknown=0 — fills swap
+        // in place, the bars themselves are built once in the ctor
+        public void UpdateMeter(int latencyMs)
         {
             int lit;
             if (latencyMs < 0) lit = 0;
@@ -766,28 +839,9 @@ namespace RdpTabsV2
             else if (latencyMs < 120) lit = 2;
             else if (latencyMs < 300) lit = 1;
             else lit = 0;
-            var g = new Grid { Width = 20, Height = 13, VerticalAlignment = VerticalAlignment.Center };
-            for (int i = 0; i < 4; i++)
-            {
-                var bar = new System.Windows.Shapes.Rectangle
-                {
-                    Width = 3,
-                    Height = 4 + i * 3,
-                    VerticalAlignment = VerticalAlignment.Bottom,
-                    HorizontalAlignment = HorizontalAlignment.Left,
-                    Margin = new Thickness(i * 5, 0, 0, 0),
-                    Fill = i < lit ? MeterLit : MeterDim
-                };
-                g.Children.Add(bar);
-            }
-            ToolTipService.SetToolTip(g, latencyMs >= 0 ? (latencyMs == 0 ? "latency <1ms" : "latency " + latencyMs + "ms") : "latency unknown");
-            return g;
-        }
-
-        private void UpdateMeter(int latencyMs)
-        {
-            _meterHost.Children.Clear();
-            _meterHost.Children.Add(MakeMeter(latencyMs));
+            for (int i = 0; i < _meterBars.Length; i++)
+                if (_meterBars[i] != null)
+                    _meterBars[i].Fill = i < lit ? MeterLit : MeterDim;
         }
 
         // physical-pixel monitor rect + the window's DPI transform → DIPs,
@@ -802,15 +856,6 @@ namespace RdpTabsV2
             int barPx = (int)(Width * dpiM);
             Left = (monitor.Left + (monitor.Width - barPx) / 2) / dpiM;
             Top = monitor.Top / dpiM;
-        }
-
-        // rebuild pills + meter from the live session list
-        public void SetState(List<BarChip> chips, int activeLatencyMs)
-        {
-            _chipPanel.Children.Clear();
-            foreach (BarChip c in chips)
-                _chipPanel.Children.Add(MakeSessionPill(c));
-            UpdateMeter(activeLatencyMs);
         }
 
         private IntPtr HwndSourceHandle()
@@ -1499,6 +1544,7 @@ namespace RdpTabsV2
             _sessions.Remove(s);
             _tabStrip.Children.Remove(s.TabButton);
             _tabStrip.Children.Remove(s.TabCloseButton);
+            _bar.RemovePill(s.Server);
             Log.W("session " + s.Name + " closed");
             if (_sessions.Count > 0) ShowSession(_sessions[_sessions.Count - 1]);
             UpdateShellState();
@@ -1640,20 +1686,25 @@ namespace RdpTabsV2
         }
 
         // rebuild pills + meter from the live session list
+        // rebuild pills + meter from the live session list — incremental:
+        // EnsurePill/UpdatePill are idempotent property patches, so switching
+        // tabs and latency probes never rebuild elements (flicker fix)
         private void RefreshBar()
         {
             if (_bar == null) return;
-            var chips = new List<BarChip>();
+            string activeName = null;
             int activeLat = -1;
             foreach (Session s in _sessions)
             {
                 bool live = false;
                 try { live = s.LoggedIn && (int)((dynamic)s.Ax.RawOcx).Connected == 1; } catch { }
-                chips.Add(new BarChip { Name = s.Server, Live = live, Active = s.Host.Visibility == Visibility.Visible, LatencyMs = s.LatencyMs });
+                bool active = s.Host.Visibility == Visibility.Visible;
+                _bar.EnsurePill(s.Server);
+                _bar.UpdatePill(s.Server, live, active, s.LatencyMs);
+                if (active) { activeName = s.Server; activeLat = s.LatencyMs; }
             }
-            Session vis = VisibleSession();
-            activeLat = vis != null ? vis.LatencyMs : -1;
-            _bar.SetState(chips, activeLat);
+            _bar.SetActivePill(activeName);
+            _bar.UpdateMeter(activeLat);
         }
 
         private void ShowFromTray()
@@ -1758,6 +1809,7 @@ namespace RdpTabsV2
             _tabStrip.Children.Add(closeBtn);
 
             Log.W("session " + name + " created for '" + server + "' config: " + s.Config.Serialize());
+            _bar.EnsurePill(server);
             ShowSession(s);
             UpdateShellState();
             RefreshBar();
