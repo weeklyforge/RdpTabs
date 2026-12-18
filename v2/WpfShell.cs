@@ -730,11 +730,26 @@ namespace RdpTabsV2
                     //    A real switch-away shows another window as the foreground.
                     //    Confirmed by the user on 0.6.15: no flash on bar clicks,
                     //    the bar still hides on a real switch-away.
-                    bool mainFore = MainIsForeground != null && MainIsForeground();
+                    // Rebuild of 0.6.15 (the one build the user confirmed flash-free; never
+                    // committed). In 0.6.15 this test compared the foreground window with
+                    // THIS bar's own handle — the code called the result "MAIN" but `src`
+                    // was the bar — so it read "is the foreground still the bar?". The
+                    // rewrite in a477574 asked the real question ("is it the main
+                    // window?"), got a truthful False at hide time (0.6.18 log, every
+                    // click) and the flash came back. Hypothesis under test: for the few
+                    // milliseconds after the cursor leaves the bar the foreground is
+                    // still the bar, and that is what kept 0.6.15 from hiding.
+                    // Logged per decision so the hypothesis is checked, not assumed.
+                    IntPtr fgNow = GetForegroundWindow();
+                    IntPtr selfNow = HwndSourceHandle();
+                    bool foregroundIsBar = fgNow != IntPtr.Zero && fgNow == selfNow;
+                    bool foregroundIsMain = MainIsForeground != null && MainIsForeground();
                     if (Environment.TickCount - _inactiveSince >= InactiveGraceMs)
-                        Log.W("bar: hide-check  inactiveFor=" + (Environment.TickCount - _inactiveSince) + "ms  foregroundIsMain=" + mainFore
+                        Log.W("bar: hide-check  inactiveFor=" + (Environment.TickCount - _inactiveSince)
+                            + "ms  foregroundIsBar=" + foregroundIsBar + "  foregroundIsMain=" + foregroundIsMain
+                            + "  fgHwnd=" + fgNow.ToInt64().ToString("X") + "  barHwnd=" + selfNow.ToInt64().ToString("X")
                             + "  cursorY=" + WinForms.Cursor.Position.Y + "  barBottom=" + (int)((Top + _fullHeight) * _dpiM));
-                    if (mainFore) return;
+                    if (foregroundIsBar) return;
                     // 2. The cursor still inside the bar counts as interacting (a
                     //    press-hold on the bar keeps the main window inactive for as
                     //    long as the button is down).
