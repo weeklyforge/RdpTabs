@@ -485,7 +485,7 @@ namespace RdpTabsV2
         public AxRdpClient Ax;
         public WindowsFormsHost Host;
         public Button TabButton;
-        public Button TabCloseButton;
+        public TextBlock TabLatencyText;   // the dim latency tail inside the tab; patched in place, never rebuilt
         public bool LoggedIn;
         public bool ConnectStarted;
         public string LastError;
@@ -1328,12 +1328,14 @@ namespace RdpTabsV2
             DockPanel.SetDock(_tool, Dock.Top);
             root.Children.Add(_tool);
 
-            // session tab strip
+            // session tab strip: a white band with breathing room above the
+            // session (the tabs used to sit right on the remote taskbar)
             _head = new Border
             {
                 Background = Theme.Surface,
                 BorderBrush = Theme.Hairline,
                 BorderThickness = new Thickness(0, 0, 0, 1),
+                Padding = new Thickness(6, 0, 6, 0),
                 Child = _tabStrip
             };
             DockPanel.SetDock(_head, Dock.Top);
@@ -1501,34 +1503,26 @@ namespace RdpTabsV2
             return null;
         }
 
-        // two-tone tab title: name bright + latency dim (v1 semantic —
-        // unknown shows nothing, a failed probe shows --)
+        // two-tone tab title: name + latency tail (v1 semantic — unknown shows
+        // nothing, a failed probe shows --). Patches the one latency TextBlock
+        // in place: the old version rebuilt the whole content on every probe,
+        // and hard-coded a grey that vanished on the blue selected tab
+        // (reported 2026-12-18).
         private void UpdateTabText(Session s)
         {
-            if (s.TabButton == null) return;
-            var panel = new StackPanel { Orientation = Orientation.Horizontal };
-            panel.Children.Add(new TextBlock { Text = s.Server, VerticalAlignment = VerticalAlignment.Center });
-            if (s.LatencyMs >= 0)
+            TextBlock tb = s.TabLatencyText;
+            if (tb == null) return;
+            string text;
+            if (s.LatencyMs >= 0) text = (s.LatencyMs == 0 ? "<1" : s.LatencyMs.ToString()) + "ms";
+            else if (s.LatencyMs == -2) text = "--";
+            else text = null;
+            if (text == null)
             {
-                panel.Children.Add(new TextBlock
-                {
-                    Text = "  " + (s.LatencyMs == 0 ? "<1" : s.LatencyMs.ToString()) + "ms",
-                    Foreground = Theme.InkDim,
-                    VerticalAlignment = VerticalAlignment.Center,
-                    Margin = new Thickness(7, 0, 0, 0)
-                });
+                tb.Visibility = Visibility.Collapsed;
+                return;
             }
-            else if (s.LatencyMs == -2)
-            {
-                panel.Children.Add(new TextBlock
-                {
-                    Text = "  --",
-                    Foreground = Theme.InkDim,
-                    VerticalAlignment = VerticalAlignment.Center,
-                    Margin = new Thickness(7, 0, 0, 0)
-                });
-            }
-            s.TabButton.Content = panel;
+            tb.Visibility = Visibility.Visible;
+            if (tb.Text != text) tb.Text = text;
         }
 
         // 3s tick: probe the visible session's server on a worker thread and
@@ -1625,7 +1619,6 @@ namespace RdpTabsV2
             _surface.Children.Remove(s.Host);
             _sessions.Remove(s);
             _tabStrip.Children.Remove(s.TabButton);
-            _tabStrip.Children.Remove(s.TabCloseButton);
             if (_bar != null) _bar.RemovePill(s.Server);   // bar exists only in fullscreen
             Log.W("session " + s.Name + " closed");
             if (_sessions.Count > 0) ShowSession(_sessions[_sessions.Count - 1]);
@@ -1881,26 +1874,47 @@ namespace RdpTabsV2
             _surface.Children.Add(host);
             _sessions.Add(s);
 
+            // one tab = name + latency + close, inside a single button (the
+            // old layout had the name and a separate square x button side by
+            // side, with a gap between them). Content elements are created
+            // once; UpdateTabText patches the latency TextBlock in place.
+            var tabName = new TextBlock { Text = server, VerticalAlignment = VerticalAlignment.Center };
+            var tabLatency = new TextBlock
+            {
+                VerticalAlignment = VerticalAlignment.Center,
+                Margin = new Thickness(7, 0, 0, 0),
+                Visibility = Visibility.Collapsed
+            };
+            var tabClose = new TextBlock
+            {
+                Text = "✕",
+                FontSize = 10,
+                Margin = new Thickness(9, 0, 0, 0),
+                VerticalAlignment = VerticalAlignment.Center,
+                Opacity = 0.55
+            };
+            var tabPanel = new StackPanel { Orientation = Orientation.Horizontal };
+            tabPanel.Children.Add(tabName);
+            tabPanel.Children.Add(tabLatency);
+            tabPanel.Children.Add(tabClose);
             var btn = new Button
             {
-                Padding = new Thickness(10, 2, 10, 2),
-                Margin = new Thickness(2, 0, 2, 0)
+                Content = tabPanel,
+                Padding = new Thickness(12, 4, 12, 4),
+                Margin = new Thickness(6, 4, 0, 4),
+                BorderThickness = new Thickness(0),
+                Cursor = Cursors.Hand
+            };
+            // click on the x closes; click anywhere else switches
+            tabClose.MouseLeftButtonUp += delegate(object s2, MouseButtonEventArgs e2)
+            {
+                e2.Handled = true;
+                CloseSession(s);
             };
             btn.Click += delegate { ShowSession(s); };
             s.TabButton = btn;
-            UpdateTabText(s);
-            var closeBtn = new Button
-            {
-                Content = "✕",
-                Padding = new Thickness(6, 2, 6, 2),
-                Margin = new Thickness(0, 2, 6, 0),
-                Foreground = Brushes.Gray,
-                Background = Brushes.Transparent
-            };
-            closeBtn.Click += delegate { CloseSession(s); };
-            s.TabCloseButton = closeBtn;
+            s.TabLatencyText = tabLatency;
             _tabStrip.Children.Add(btn);
-            _tabStrip.Children.Add(closeBtn);
 
             Log.W("session " + name + " created for '" + server + "' config: " + s.Config.Serialize());
             if (_bar != null) _bar.EnsurePill(server);   // bar exists only in fullscreen
@@ -1937,7 +1951,7 @@ namespace RdpTabsV2
             foreach (object b in _tabStrip.Children)
             {
                 var bt = b as Button;
-                if (bt == null) continue;   // the strip also holds the close buttons
+                if (bt == null) continue;
                 bool active = bt == s.TabButton;
                 FontWeight fw = active ? FontWeights.Bold : FontWeights.Normal;
                 Brush back = active ? Accent : Brushes.White;
@@ -1946,8 +1960,17 @@ namespace RdpTabsV2
                 if (!ReferenceEquals(bt.Background, back)) bt.Background = back;
                 if (!ReferenceEquals(bt.Foreground, fore)) bt.Foreground = fore;
             }
+            // the latency tail is a shade lighter than the name on either
+            // background: grey on white, translucent white on the accent tab
+            foreach (Session o in _sessions)
+            {
+                if (o.TabLatencyText == null) continue;
+                Brush dim = o == s ? TabLatencyOnAccent : Theme.InkDim;
+                if (!ReferenceEquals(o.TabLatencyText.Foreground, dim)) o.TabLatencyText.Foreground = dim;
+            }
             RefreshBar();
         }
+        private static readonly Brush TabLatencyOnAccent = new SolidColorBrush(Color.FromArgb(0xB8, 0xff, 0xff, 0xff));
 
         // Everything the connection needs is configured BEFORE Connect (v1's
         // order), shared by first connect and manual reconnect.
