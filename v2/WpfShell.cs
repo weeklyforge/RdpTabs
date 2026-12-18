@@ -540,6 +540,9 @@ namespace RdpTabsV2
         private WinForms.Timer _ticker;
         private bool _closed;
         private string _hoverPill;
+        private bool _mainWasActive = true;                 // for the falling edge of the main window's activity
+        private int _inactiveSince = Environment.TickCount; // TickCount at that falling edge
+        private const int InactiveGraceMs = 400;            // longer than the click-to-reactivate gap (~20ms), shorter than a deliberate switch-away
 
         private sealed class PillRefs
         {
@@ -667,14 +670,25 @@ namespace RdpTabsV2
                 bool nearTop = _mouseOver || (WinForms.Cursor.Position.Y - _monitor.Top < 40);
                 if (!mainActive)
                 {
-                    // another app owns the foreground: the bar stays out of
-                    // the way completely — NO top-edge peek (measured
-                    // 2026-12-18: brushing top while working in a host app
-                    // popped the bar constantly, right where IME toolbars
-                    // live). Clicking back into the session restores it.
-                    if (IsVisible) { Hide(); SetNativeTop(false); }
+                    // Grace period before hiding. Clicking a bar pill
+                    // deactivates the main window for ~20ms (the press lands
+                    // on this window) until SwitchRequested re-activates it;
+                    // a 250ms ticker sampling inside that gap hid and re-showed
+                    // the bar = the flicker on every tab switch (logged
+                    // 2026-12-18 09:28: 17/17 switches ran with IsActive=false).
+                    // A real switch to a host app stays inactive, so it still
+                    // hides once the grace has elapsed. Hovering the bar also
+                    // holds it: the user is interacting with it.
+                    if (_mainWasActive) _inactiveSince = Environment.TickCount;
+                    _mainWasActive = false;
+                    bool interacting = _mouseOver || WinForms.Form.ActiveForm != null && WinForms.Form.ActiveForm.Handle == HwndSourceHandle();
+                    if (!interacting && Environment.TickCount - _inactiveSince >= InactiveGraceMs)
+                    {
+                        if (IsVisible) { Hide(); SetNativeTop(false); }
+                    }
                     return;
                 }
+                _mainWasActive = true;
                 // session owns the foreground: bar rides above it
                 if (!IsVisible) { Show(); SetNativeTop(true); }
                 int targetH = _pinned ? _fullHeight : (nearTop ? _fullHeight : _sliverHeight);
@@ -887,6 +901,22 @@ namespace RdpTabsV2
             _nativeTop = top;
             SetWindowPos(h, top ? HwndTopmost : HwndNotopmost, 0, 0, 0, 0,
                 SwpNoActivate | SwpNoSize | SwpNoMove);
+        }
+
+        // Re-raise the bar above the session surface unconditionally and
+        // without activating it. Isolated by experiment 2026-12-18 09:31:
+        // switching sessions calls main-window Activate(), whose z-order
+        // raise puts the fullscreen window over the bar for up to one
+        // ticker interval (250ms) — that cover-and-re-raise IS the flicker
+        // (clicking the already-shown session's pill skipped Activate and
+        // did not flash). Call it right after every Activate().
+        public void RaiseAboveSession()
+        {
+            IntPtr h = HwndSourceHandle();
+            if (h == IntPtr.Zero || _closed) return;
+            SetWindowPos(h, HwndTopmost, 0, 0, 0, 0,
+                SwpNoActivate | SwpNoSize | SwpNoMove);
+            _nativeTop = true;
         }
     }
 
@@ -2105,7 +2135,13 @@ namespace RdpTabsV2
                 _bar.SwitchRequested = delegate(string srv)
                 {
                     Session t = FindOpenSessionByServer(srv);
-                    if (t != null) { ShowSession(t); Activate(); }
+                    if (t == null) return;
+                    if (t.Host.Visibility == Visibility.Visible) return;   // already on screen: nothing to do
+                    ShowSession(t);
+                    Activate();
+                    // Activate() raises the fullscreen window over the bar —
+                    // put the bar back on top now, not on the next ticker tick
+                    if (_bar != null) _bar.RaiseAboveSession();
                 };
                 _bar.CloseSessionRequested = delegate(string srv)
                 {
