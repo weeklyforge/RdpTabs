@@ -1905,13 +1905,26 @@ namespace RdpTabsV2
                 BorderThickness = new Thickness(0),
                 Cursor = Cursors.Hand
             };
-            // click on the x closes; click anywhere else switches
-            tabClose.MouseLeftButtonUp += delegate(object s2, MouseButtonEventArgs e2)
+            // A WPF Button captures the mouse on press and swallows the
+            // release itself, so an inner element never sees MouseLeftButtonUp
+            // (the first version hung the close on that and the x did nothing;
+            // logged 2026-12-18 10:32 — every x click ended in a switch).
+            // Route through the button's own Click instead: the x marks the
+            // press in a local flag, Click decides close vs switch.
+            bool closePressed = false;
+            tabClose.MouseLeftButtonDown += delegate(object s2, MouseButtonEventArgs e2)
             {
-                e2.Handled = true;
-                CloseSession(s);
+                closePressed = true;
+                e2.Handled = true;   // keep the press from starting a drag/select elsewhere
             };
-            btn.Click += delegate { ShowSession(s); };
+            btn.Click += delegate
+            {
+                bool close = closePressed;
+                closePressed = false;   // always consume: a press on the x followed by a drag-out release never fires Click, and a stale flag would close the session on the next plain tab click
+                if (close) CloseSession(s);
+                else ShowSession(s);
+            };
+            btn.MouseLeave += delegate { closePressed = false; };   // left the tab while pressed: not a close click
             s.TabButton = btn;
             s.TabLatencyText = tabLatency;
             _tabStrip.Children.Add(btn);
