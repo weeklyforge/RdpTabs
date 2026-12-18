@@ -508,6 +508,8 @@ namespace RdpTabsV2
         public static readonly Brush Hairline = new SolidColorBrush(Color.FromRgb(0xe5, 0xe5, 0xe5));
         public static readonly Brush Canvas = new SolidColorBrush(Color.FromRgb(0xf3, 0xf4, 0xf6));   // window canvas behind white surfaces
         public static readonly Brush CardHover = new SolidColorBrush(Color.FromRgb(0xf0, 0xf6, 0xfc));
+        public const double CardShadowRest = 0.22;   // start-page card drop shadow, at rest / hovered
+        public const double CardShadowHover = 0.4;
         public static readonly Brush TextBoxBorder = new SolidColorBrush(Color.FromRgb(0xd9, 0xd9, 0xd9));
         public static readonly Brush Accent = new SolidColorBrush(Color.FromRgb(0x0F, 0x6C, 0xBD));
         public static readonly Brush RowHover = new SolidColorBrush(Color.FromRgb(0xe9, 0xf1, 0xfa));
@@ -1653,8 +1655,8 @@ namespace RdpTabsV2
                         Color = Color.FromArgb(0x14, 0x1f, 0x2a, 0x37),
                         Direction = 270,
                         ShadowDepth = 1,
-                        BlurRadius = 6,
-                        Opacity = 0.5
+                        BlurRadius = 4,
+                        Opacity = Theme.CardShadowRest   // halved from 0.5/0.9 after "too heavy" (2026-12-18)
                     },
                     Cursor = Cursors.Hand
                 };
@@ -1741,14 +1743,14 @@ namespace RdpTabsV2
                 row.MouseEnter += delegate
                 {
                     row.Background = Theme.CardHover;
-                    cardShadow.Opacity = 0.9;   // the card lifts a little on hover
+                    cardShadow.Opacity = Theme.CardShadowHover;   // the card lifts a little on hover
                     editLabel.Visibility = Visibility.Visible;
                     deleteLabel.Visibility = Visibility.Visible;
                 };
                 row.MouseLeave += delegate
                 {
                     row.Background = Brushes.White;
-                    cardShadow.Opacity = 0.5;
+                    cardShadow.Opacity = Theme.CardShadowRest;
                     editLabel.Visibility = Visibility.Collapsed;
                     deleteLabel.Visibility = Visibility.Collapsed;
                 };
