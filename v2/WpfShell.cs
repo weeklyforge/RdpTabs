@@ -954,14 +954,18 @@ namespace RdpTabsV2
     // via Visibility so SizeToContent tracks it (no v1-style manual geometry).
     internal sealed class ConnectDialog : Window
     {
-        private readonly TextBox _server = new TextBox();
-        private readonly TextBox _user = new TextBox();
+        private const double FieldHeight = 26;   // one height for every field in the dialog
+        private readonly TextBox _server = new TextBox { MinHeight = FieldHeight };
+        private readonly TextBox _user = new TextBox { MinHeight = FieldHeight };
         // PasswordBox = always masked (v1 used UseSystemPasswordChar on a
         // WinForms TextBox; the v2 port was plaintext until 2026-12-18)
-        private readonly PasswordBox _pass = new PasswordBox { FontFamily = new FontFamily("Consolas") };
-        private readonly TextBox _domain = new TextBox();
+        private readonly PasswordBox _pass = new PasswordBox { FontFamily = new FontFamily("Consolas"), MinHeight = FieldHeight };
+        private readonly TextBox _domain = new TextBox { MinHeight = FieldHeight };
         private readonly CheckBox _save = new CheckBox { Content = "Save password" };
-        private readonly ComboBox _recent = new ComboBox { Width = 220, HorizontalAlignment = HorizontalAlignment.Left };
+        // stretched like the text boxes (no fixed width) and given the same
+        // MinHeight: content-sized, the combo came out shorter and narrower
+        // than the fields below it (reported 2026-12-18)
+        private readonly ComboBox _recent = new ComboBox { MinHeight = FieldHeight };
         private readonly List<HistoryStore.Entry> _recentEntries = new List<HistoryStore.Entry>();
         private readonly TextBox _port = new TextBox { Text = "3389", Width = 64 };
         private readonly ComboBox _color = new ComboBox { Width = 64 };
