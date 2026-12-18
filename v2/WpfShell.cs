@@ -956,7 +956,9 @@ namespace RdpTabsV2
     {
         private readonly TextBox _server = new TextBox();
         private readonly TextBox _user = new TextBox();
-        private readonly TextBox _pass = new TextBox { FontFamily = new FontFamily("Consolas") };
+        // PasswordBox = always masked (v1 used UseSystemPasswordChar on a
+        // WinForms TextBox; the v2 port was plaintext until 2026-12-18)
+        private readonly PasswordBox _pass = new PasswordBox { FontFamily = new FontFamily("Consolas") };
         private readonly TextBox _domain = new TextBox();
         private readonly CheckBox _save = new CheckBox { Content = "Save password" };
         private readonly ComboBox _recent = new ComboBox { Width = 220, HorizontalAlignment = HorizontalAlignment.Left };
@@ -977,7 +979,7 @@ namespace RdpTabsV2
 
         public string Server { get { return _server.Text.Trim(); } }
         public string UserName { get { return _user.Text.Trim(); } }
-        public string Password { get { return _pass.Text; } }
+        public string Password { get { return _pass.Password; } }
         public string Domain { get { return _domain.Text.Trim(); } }
         public bool SavePassword { get { return _save.IsChecked == true; } }
 
@@ -1146,12 +1148,12 @@ namespace RdpTabsV2
 
             // Credential Manager prefill (v1 ctor semantic): nothing preset and
             // a generic TERMSRV credential exists for the server
-            if (presetPassword == null && presetServer != null && presetServer.Length > 0 && _pass.Text.Length == 0)
+            if (presetPassword == null && presetServer != null && presetServer.Length > 0 && _pass.Password.Length == 0)
             {
                 CredManStore.Credentials cc = CredManStore.Get(presetServer);
                 if (cc != null)
                 {
-                    _pass.Text = cc.Password;
+                    _pass.Password = cc.Password;
                     if (_user.Text.Trim().Length == 0 && !string.IsNullOrEmpty(cc.User)) _user.Text = cc.User;
                     _save.IsChecked = true;
                 }
@@ -1180,7 +1182,7 @@ namespace RdpTabsV2
                     if (_user.Text.Trim().Length == 0 && !string.IsNullOrEmpty(cc.User)) _user.Text = cc.User;
                 }
             }
-            _pass.Text = pwd ?? "";
+            _pass.Password = pwd ?? "";
             _save.IsChecked = pwd != null;
             SessionConfig c = SessionConfig.Parse(e.Config);
             _port.Text = c.Port.ToString();
