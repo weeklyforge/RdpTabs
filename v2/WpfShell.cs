@@ -506,6 +506,8 @@ namespace RdpTabsV2
         public static readonly Brush Ink = new SolidColorBrush(Color.FromRgb(0x1b, 0x1b, 0x1b));
         public static readonly Brush InkDim = new SolidColorBrush(Color.FromRgb(0x60, 0x60, 0x60));
         public static readonly Brush Hairline = new SolidColorBrush(Color.FromRgb(0xe5, 0xe5, 0xe5));
+        public static readonly Brush Canvas = new SolidColorBrush(Color.FromRgb(0xf3, 0xf4, 0xf6));   // window canvas behind white surfaces
+        public static readonly Brush CardHover = new SolidColorBrush(Color.FromRgb(0xf0, 0xf6, 0xfc));
         public static readonly Brush TextBoxBorder = new SolidColorBrush(Color.FromRgb(0xd9, 0xd9, 0xd9));
         public static readonly Brush Accent = new SolidColorBrush(Color.FromRgb(0x0F, 0x6C, 0xBD));
         public static readonly Brush RowHover = new SolidColorBrush(Color.FromRgb(0xe9, 0xf1, 0xfa));
@@ -1287,7 +1289,7 @@ namespace RdpTabsV2
             Title = "RdpTabs v2 " + ver;
             Width = 1260;
             Height = 700;
-            Background = new SolidColorBrush(Color.FromRgb(0xfa, 0xfa, 0xfa));
+            Background = Theme.Canvas;   // light grey canvas: white start-page cards read as cards on it
 
             var root = new DockPanel();
 
@@ -1350,7 +1352,7 @@ namespace RdpTabsV2
             // start page replaces it while no session is open
             var fill = new Grid();
             _surface.Background = new SolidColorBrush(Color.FromRgb(0x10, 0x10, 0x10));
-            _startPage.Background = Brushes.White;
+            _startPage.Background = Brushes.Transparent;   // sits on the window's light-grey canvas
             fill.Children.Add(_surface);
             fill.Children.Add(_startPage);
             root.Children.Add(fill);
@@ -1639,12 +1641,21 @@ namespace RdpTabsV2
             {
                 var row = new Border
                 {
-                    Padding = new Thickness(10, 8, 10, 8),
-                    Margin = new Thickness(0, 0, 0, 6),
-                    CornerRadius = new CornerRadius(6),
+                    Padding = new Thickness(14, 10, 14, 10),
+                    Margin = new Thickness(0, 0, 0, 8),
+                    CornerRadius = new CornerRadius(8),
                     Background = Brushes.White,
-                    BorderBrush = Theme.Hairline,
-                    BorderThickness = new Thickness(1),
+                    // no outline: a soft drop shadow separates the card from the
+                    // grey canvas (the hairline box on near-white read as a dull
+                    // grey slab, reported 2026-12-18)
+                    Effect = new System.Windows.Media.Effects.DropShadowEffect
+                    {
+                        Color = Color.FromArgb(0x14, 0x1f, 0x2a, 0x37),
+                        Direction = 270,
+                        ShadowDepth = 1,
+                        BlurRadius = 6,
+                        Opacity = 0.5
+                    },
                     Cursor = Cursors.Hand
                 };
                 var g = new Grid();
@@ -1726,15 +1737,18 @@ namespace RdpTabsV2
                 g.Children.Add(right);
 
                 row.Child = g;
+                var cardShadow = (System.Windows.Media.Effects.DropShadowEffect)row.Effect;
                 row.MouseEnter += delegate
                 {
-                    row.Background = new SolidColorBrush(Color.FromRgb(0xe9, 0xf1, 0xfa));
+                    row.Background = Theme.CardHover;
+                    cardShadow.Opacity = 0.9;   // the card lifts a little on hover
                     editLabel.Visibility = Visibility.Visible;
                     deleteLabel.Visibility = Visibility.Visible;
                 };
                 row.MouseLeave += delegate
                 {
                     row.Background = Brushes.White;
+                    cardShadow.Opacity = 0.5;
                     editLabel.Visibility = Visibility.Collapsed;
                     deleteLabel.Visibility = Visibility.Collapsed;
                 };
