@@ -1544,7 +1544,7 @@ namespace RdpTabsV2
             _sessions.Remove(s);
             _tabStrip.Children.Remove(s.TabButton);
             _tabStrip.Children.Remove(s.TabCloseButton);
-            _bar.RemovePill(s.Server);
+            if (_bar != null) _bar.RemovePill(s.Server);   // bar exists only in fullscreen
             Log.W("session " + s.Name + " closed");
             if (_sessions.Count > 0) ShowSession(_sessions[_sessions.Count - 1]);
             UpdateShellState();
@@ -1809,7 +1809,7 @@ namespace RdpTabsV2
             _tabStrip.Children.Add(closeBtn);
 
             Log.W("session " + name + " created for '" + server + "' config: " + s.Config.Serialize());
-            _bar.EnsurePill(server);
+            if (_bar != null) _bar.EnsurePill(server);   // bar exists only in fullscreen
             ShowSession(s);
             UpdateShellState();
             RefreshBar();
