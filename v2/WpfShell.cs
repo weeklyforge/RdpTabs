@@ -678,7 +678,7 @@ namespace RdpTabsV2
                 // session owns the foreground: bar rides above it
                 if (!IsVisible) { Show(); SetNativeTop(true); }
                 int targetH = _pinned ? _fullHeight : (nearTop ? _fullHeight : _sliverHeight);
-                Height = targetH;
+                if (Height != targetH) Height = targetH;   // same-value Height writes invalidate the layered window too
                 IntPtr h = HwndSourceHandle();
                 if (h == IntPtr.Zero) return;
                 // re-raise EVERY tick: the session surface raises itself above
@@ -797,20 +797,34 @@ namespace RdpTabsV2
             }
         }
 
-        // patch one pill's visual state in place — never rebuild
+        // patch one pill's visual state in place — never rebuild, and write
+        // NOTHING unless something changed: same-value property writes still
+        // invalidate the layered window, and the 3s probe drove them 4x/min
+        // (the residual bar flicker, measured 2026-12-18)
         public void UpdatePill(string name, bool live, bool active, int latencyMs)
         {
             PillRefs p;
             if (!_pills.TryGetValue(name, out p)) return;
+            if (p.Live == live && p.Active == active && p.LatencyMs == latencyMs) return;
+            ApplyPill(p, name, live, active, latencyMs);
+        }
+
+        // the single writer: diffs each property against the desired state
+        private void ApplyPill(PillRefs p, string name, bool live, bool active, int latencyMs)
+        {
             p.Live = live;
             p.Active = active;
             p.LatencyMs = latencyMs;
-            bool hovered = _hoverPill == name;
-            p.Dot.Fill = live ? DotLive : DotDead;
-            p.Name.Foreground = active ? InkBright : InkDim;
-            p.Border.Background = active ? PillActive : (hovered ? PillHover : PillIdle);
-            System.Windows.Controls.ToolTipService.SetToolTip(p.Border,
-                latencyMs >= 0 ? (latencyMs == 0 ? "<1ms" : latencyMs + "ms") : (latencyMs == -2 ? "probe failed" : null));
+            Brush dotFill = live ? DotLive : DotDead;
+            if (!ReferenceEquals(p.Dot.Fill, dotFill)) p.Dot.Fill = dotFill;
+            Brush ink = active ? InkBright : InkDim;
+            if (!ReferenceEquals(p.Name.Foreground, ink)) p.Name.Foreground = ink;
+            Brush back = active ? PillActive : (_hoverPill == name ? PillHover : PillIdle);
+            if (!ReferenceEquals(p.Border.Background, back)) p.Border.Background = back;
+            string tip = latencyMs >= 0 ? (latencyMs == 0 ? "<1ms" : latencyMs + "ms") : (latencyMs == -2 ? "probe failed" : null);
+            // the tooltip is a new string object every call — compare by value
+            if (!string.Equals(p.Border.ToolTip as string, tip))
+                System.Windows.Controls.ToolTipService.SetToolTip(p.Border, tip);
         }
 
         // move the active highlight without touching the other pills
@@ -820,10 +834,7 @@ namespace RdpTabsV2
             {
                 bool active = kv.Key == name;
                 if (kv.Value.Active == active) continue;
-                kv.Value.Active = active;
-                bool hovered = _hoverPill == kv.Key;
-                kv.Value.Border.Background = active ? PillActive : (hovered ? PillHover : PillIdle);
-                kv.Value.Name.Foreground = active ? InkBright : InkDim;
+                ApplyPill(kv.Value, kv.Key, kv.Value.Live, active, kv.Value.LatencyMs);
             }
         }
 
@@ -839,10 +850,13 @@ namespace RdpTabsV2
             else if (latencyMs < 120) lit = 2;
             else if (latencyMs < 300) lit = 1;
             else lit = 0;
+            if (lit == _meterLit) return;   // unchanged bar count: no writes
+            _meterLit = lit;
             for (int i = 0; i < _meterBars.Length; i++)
                 if (_meterBars[i] != null)
                     _meterBars[i].Fill = i < lit ? MeterLit : MeterDim;
         }
+        private int _meterLit = -1;
 
         // physical-pixel monitor rect + the window's DPI transform → DIPs,
         // a fixed wide strip centered on the monitor top (the native bar's
@@ -1832,15 +1846,25 @@ namespace RdpTabsV2
         private void ShowSession(Session s)
         {
             Log.W("switch -> " + s.Name + " (Visibility toggle)");
+            // write only what changes: re-assigning Visibility on the shown
+            // host and same-value button brushes each force a layout/render
+            // pass (bar flicker on tab switch, measured 2026-12-18)
             foreach (Session o in _sessions)
-                o.Host.Visibility = o == s ? Visibility.Visible : Visibility.Hidden;
+            {
+                Visibility want = o == s ? Visibility.Visible : Visibility.Hidden;
+                if (o.Host.Visibility != want) o.Host.Visibility = want;
+            }
             foreach (object b in _tabStrip.Children)
             {
-                var bt = (Button)b;
+                var bt = b as Button;
+                if (bt == null) continue;   // the strip also holds the close buttons
                 bool active = bt == s.TabButton;
-                bt.FontWeight = active ? FontWeights.Bold : FontWeights.Normal;
-                bt.Background = active ? Accent : Brushes.White;
-                bt.Foreground = active ? Brushes.White : Brushes.Black;
+                FontWeight fw = active ? FontWeights.Bold : FontWeights.Normal;
+                Brush back = active ? Accent : Brushes.White;
+                Brush fore = active ? Brushes.White : Brushes.Black;
+                if (bt.FontWeight != fw) bt.FontWeight = fw;
+                if (!ReferenceEquals(bt.Background, back)) bt.Background = back;
+                if (!ReferenceEquals(bt.Foreground, fore)) bt.Foreground = fore;
             }
             RefreshBar();
         }
