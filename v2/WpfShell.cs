@@ -1911,22 +1911,19 @@ namespace RdpTabsV2
             // logged 2026-12-18 10:32 — every x click ended in a switch).
             // Route through the button's own Click instead: the x marks the
             // press in a local flag, Click decides close vs switch.
-            // Second attempt also failed: it set e.Handled = true on the x's
-            // press, which stopped the Button from ever seeing the press, so
-            // it never raised Click and the flag was set but never read
-            // (logged 2026-12-18 10:33: x clicks produced no Click at all).
-            // The press must bubble to the Button. The x only records it.
+            // The press must NOT be marked Handled: the Button only raises
+            // Click when it sees the press (second attempt set Handled and got
+            // 9 presses, 0 Clicks — logged 2026-12-18 10:33).
+            // Confirmed working by the user on 0.6.3 (x closes, name switches).
             bool closePressed = false;
             tabClose.MouseLeftButtonDown += delegate(object s2, MouseButtonEventArgs e2)
             {
                 closePressed = true;
-                Log.W("tab: x pressed on " + s.Name);
             };
             btn.Click += delegate
             {
                 bool close = closePressed;
                 closePressed = false;   // always consume: a press on the x followed by a drag-out release never fires Click, and a stale flag would close the session on the next plain tab click
-                Log.W("tab: Click on " + s.Name + " close=" + close);
                 if (close) CloseSession(s);
                 else ShowSession(s);
             };
