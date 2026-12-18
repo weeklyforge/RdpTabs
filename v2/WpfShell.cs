@@ -150,16 +150,9 @@ namespace RdpTabsV2
                     {
                         string[] parts = line.Split('\t');
                         if (parts.Length < 3) continue;
-                        long ticks;
-                        if (!long.TryParse(parts[2], out ticks)) continue;
-                        list.Add(new Entry
-                        {
-                            Server = parts[0],
-                            User = parts[1],
-                            Last = new DateTime(ticks),
-                            ProtectedPassword = parts.Length > 3 && parts[3].Length > 0 ? parts[3] : null,
-                            Config = parts.Length > 4 && parts[4].Length > 0 ? parts[4] : null
-                        });
+                        Entry parsed = ParseLine(parts);
+                        if (parsed == null) continue;
+                        list.Add(parsed);
                     }
                     list.Sort(delegate(Entry a, Entry b) { return b.Last.CompareTo(a.Last); });
                 }
@@ -202,9 +195,44 @@ namespace RdpTabsV2
         {
             using (var w = new System.IO.StreamWriter(StorePath, false))
                 foreach (Entry e in list)
+                {
+                    // A missing password must still occupy column 4 when a
+                    // config follows: an empty column keeps the config in
+                    // column 5. Omitting it shifted the config into the
+                    // password column, where Decrypt choked on it as Base-64
+                    // (every such row logged "password decrypt failed";
+                    // inherited verbatim from v1, found 2026-12-18).
+                    string pwd = e.ProtectedPassword ?? "";
+                    string cfg = e.Config;
+                    if (cfg != null) pwd = "\t" + pwd;
+                    else if (e.ProtectedPassword != null) pwd = "\t" + pwd;
                     w.WriteLine(e.Server + "\t" + e.User + "\t" + e.Last.Ticks
-                        + (e.ProtectedPassword == null ? "" : "\t" + e.ProtectedPassword)
-                        + (e.Config == null ? "" : "\t" + e.Config));
+                        + pwd + (cfg == null ? "" : "\t" + cfg));
+                }
+        }
+
+        // Columns: server, user, ticks, [password], [config]. Files written by
+        // the column-shift bug hold the config blob in the password slot; put
+        // it back and drop the bogus password.
+        private static Entry ParseLine(string[] parts)
+        {
+            long ticks;
+            if (!long.TryParse(parts[2], out ticks)) return null;
+            string password = parts.Length > 3 && parts[3].Length > 0 ? parts[3] : null;
+            string config = parts.Length > 4 && parts[4].Length > 0 ? parts[4] : null;
+            if (password != null && config == null && password.StartsWith("port="))
+            {
+                config = password;
+                password = null;
+            }
+            return new Entry
+            {
+                Server = parts[0],
+                User = parts[1],
+                Last = new DateTime(ticks),
+                ProtectedPassword = password,
+                Config = config
+            };
         }
 
         public static bool Remove(string server)
