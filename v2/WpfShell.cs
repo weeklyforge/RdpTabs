@@ -574,13 +574,17 @@ namespace RdpTabsV2
         private string _hoverPill;
         private bool _mainWasActive = true;                 // for the falling edge of the main window's activity
         private int _inactiveSince = Environment.TickCount; // TickCount at that falling edge
-        private const int InactiveGraceMs = 400;            // only still gates case (b); case (a) is excluded by the foreground rule above
+        private const int InactiveGraceMs = 400;            // gates the hide once neither rule 1 nor rule 2 applies
 
-        // Is the owner (main) window the foreground window right now? Asked of
-        // the OS, not of WPF's IsActive — see the hide rule in the ticker.
+        // Is the foreground window this bar itself? Asked of the OS. See rule 1
+        // in the ticker for why this, and not the main window, is the test.
         [System.Runtime.InteropServices.DllImport("user32.dll")]
         private static extern IntPtr GetForegroundWindow();
-        public Func<bool> MainIsForeground;
+        private bool IsForegroundBar()
+        {
+            IntPtr self = HwndSourceHandle();
+            return self != IntPtr.Zero && self == GetForegroundWindow();
+        }
 
         private sealed class PillRefs
         {
@@ -708,47 +712,32 @@ namespace RdpTabsV2
                 bool nearTop = _mouseOver || (WinForms.Cursor.Position.Y - _monitor.Top < 40);
                 if (!mainActive)
                 {
-                    // The main window reports inactive here for two very different
-                    // situations, which cannot be told apart by elapsed time:
-                    //   (a) the user pressed on the bar (it is a separate window) and
-                    //       is moving back into the session — the main window
-                    //       re-activates within milliseconds;
-                    //   (b) the user switched to another application.
-                    // The hide must fire for (b) only. The rule that works is the
-                    // foreground window, not the clock:
+                    // The main window reports inactive here for three different situations,
+                    // which elapsed time cannot tell apart (all last about half a second or
+                    // more). The hide must fire for (c) only:
+                    //   (a) the cursor is over the bar, or a button is held down on it;
+                    //   (b) the user clicked the bar and moved back into the session;
+                    //   (c) the user switched to another application.
                     if (_mainWasActive) _inactiveSince = Environment.TickCount;
                     _mainWasActive = false;
-                    // 1. Never hide while the main window itself owns the foreground.
-                    //    Measured 2026-12-18 14:19 (3 of 3 clicks): the hide fired
-                    //    with the cursor 140..440px below the bar, already inside the
-                    //    session, foreground = MAIN, and the main window re-activated
-                    //    6..8ms later — a needless hide/show pair. That pair IS the
-                    //    flash (phone video 2026-12-18: the bar fades for one frame,
-                    //    is gone for ~7 frames, comes back). WPF's IsActive reads
-                    //    false in that instant although the window is still the
-                    //    foreground one, so IsActive alone is not a safe hide trigger.
-                    //    A real switch-away shows another window as the foreground.
-                    //    Confirmed by the user on 0.6.15: no flash on bar clicks,
-                    //    the bar still hides on a real switch-away.
-                    // Rebuild of 0.6.15 (the one build the user confirmed flash-free; never
-                    // committed). In 0.6.15 this test compared the foreground window with
-                    // THIS bar's own handle — the code called the result "MAIN" but `src`
-                    // was the bar — so it read "is the foreground still the bar?". The
-                    // rewrite in a477574 asked the real question ("is it the main
-                    // window?"), got a truthful False at hide time (0.6.18 log, every
-                    // click) and the flash came back. Hypothesis under test: for the few
-                    // milliseconds after the cursor leaves the bar the foreground is
-                    // still the bar, and that is what kept 0.6.15 from hiding.
-                    // Logged per decision so the hypothesis is checked, not assumed.
-                    IntPtr fgNow = GetForegroundWindow();
-                    IntPtr selfNow = HwndSourceHandle();
-                    bool foregroundIsBar = fgNow != IntPtr.Zero && fgNow == selfNow;
-                    bool foregroundIsMain = MainIsForeground != null && MainIsForeground();
-                    if (Environment.TickCount - _inactiveSince >= InactiveGraceMs)
-                        Log.W("bar: hide-check  inactiveFor=" + (Environment.TickCount - _inactiveSince)
-                            + "ms  foregroundIsBar=" + foregroundIsBar + "  foregroundIsMain=" + foregroundIsMain
-                            + "  fgHwnd=" + fgNow.ToInt64().ToString("X") + "  barHwnd=" + selfNow.ToInt64().ToString("X")
-                            + "  cursorY=" + WinForms.Cursor.Position.Y + "  barBottom=" + (int)((Top + _fullHeight) * _dpiM));
+
+                    // 1. Never hide while the foreground window is the bar itself.
+                    //    After a click on the bar the OS keeps the bar as the foreground
+                    //    window even once the cursor is back inside the session, until the
+                    //    session is clicked. Measured 2026-12-18 14:50 (0.6.19 log, every
+                    //    hide decision during the bar clicks): foreground hwnd == bar hwnd,
+                    //    main window not foreground, cursor already ~200px below the bar.
+                    //    Hiding there and re-showing on the next tick when the main window
+                    //    came back was needless, and that hide/show pair is the flash
+                    //    (phone video 2026-12-18: the bar fades for one frame, is gone ~7
+                    //    frames). A real switch-away shows another window as the foreground
+                    //    and still hides (166 of 185 decisions in the same log).
+                    //    Confirmed flash-free by the user on 0.6.19.
+                    //    Note it is the BAR that must be tested, not the main window: the
+                    //    main window is not foreground in case (b) either, so a "is the main
+                    //    window foreground" rule does not stop the hide (a477574 did exactly
+                    //    that and the flash returned on 0.6.16..0.6.18).
+                    bool foregroundIsBar = IsForegroundBar();
                     if (foregroundIsBar) return;
                     // 2. The cursor still inside the bar counts as interacting (a
                     //    press-hold on the bar keeps the main window inactive for as
@@ -1883,18 +1872,6 @@ namespace RdpTabsV2
             Activate();
         }
 
-        // Is this window the foreground window right now, asked of the OS? Used
-        // by the bar's hide rule: WPF's IsActive reads false for a few
-        // milliseconds after a press on the bar although this window is still
-        // the foreground one, and that gap is exactly when the bar must NOT hide.
-        [System.Runtime.InteropServices.DllImport("user32.dll")]
-        private static extern IntPtr GetForegroundWindow();
-        private bool IsForegroundWindow()
-        {
-            var src = (System.Windows.Interop.HwndSource)PresentationSource.FromVisual(this);
-            return src != null && src.Handle == GetForegroundWindow();
-        }
-
         // v1 FormClosing semantic: live sessions ask (disconnect+close / hide
         // to tray / stay), idle sessions hide to tray instead of exiting
         protected override void OnClosing(System.ComponentModel.CancelEventArgs e)
@@ -2315,7 +2292,6 @@ namespace RdpTabsV2
                 _bar.MinimizeRequested = delegate { WindowState = WindowState.Minimized; };
                 _bar.MainActive = delegate { return IsActive; };
                 _bar.MainVisible = delegate { return IsVisible && WindowState != WindowState.Minimized; };
-                _bar.MainIsForeground = delegate { return IsForegroundWindow(); };   // the bar's hide rule asks the OS, not IsActive
                 _bar.SwitchRequested = delegate(string srv)
                 {
                     Session t = FindOpenSessionByServer(srv);
