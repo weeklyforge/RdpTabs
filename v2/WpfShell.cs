@@ -631,32 +631,33 @@ namespace RdpTabsV2
                     SetNativeTop(false);
                     return;
                 }
-                if (!IsVisible) Show();
-                bool top = _mouseOver || IsActive || (MainActive != null && MainActive());
-                int targetH = _pinned ? _fullHeight : _sliverHeight;
-                if (!_pinned)
+                bool mainActive = MainActive != null && MainActive();
+                bool nearTop = _mouseOver || (WinForms.Cursor.Position.Y - _monitor.Top < 40);
+                if (!mainActive)
                 {
-                    // unpinned: expand when the cursor hovers the bar or
-                    // brushes the top edge, collapse to a sliver otherwise
-                    bool near = _mouseOver || (WinForms.Cursor.Position.Y - _monitor.Top < 40);
-                    targetH = near ? _fullHeight : _sliverHeight;
-                    top = top && near;
+                    // another app owns the foreground: yield completely
+                    // (HWND_NOTOPMOST alone would still sit above the
+                    // foreground app — the native bar hides instead);
+                    // brushing the top edge peeks the bar back, non-activating
+                    if (nearTop)
+                    {
+                        if (!IsVisible) { Show(); SetNativeTop(true); }
+                        Height = _fullHeight;
+                    }
+                    else if (IsVisible) { Hide(); SetNativeTop(false); }
+                    return;
                 }
+                // session owns the foreground: bar rides above it
+                if (!IsVisible) { Show(); SetNativeTop(true); }
+                int targetH = _pinned ? _fullHeight : (nearTop ? _fullHeight : _sliverHeight);
                 Height = targetH;
-                // re-assert EVERY tick while top: the session surface raises
-                // itself above topmost floats on focus/activation — a cached
-                // flag would leave the bar buried behind it (§九-2). The
-                // z-order MUST apply here (no SwpNoZorder): the whole point
-                // of this call is to re-raise above the session surface.
                 IntPtr h = HwndSourceHandle();
                 if (h == IntPtr.Zero) return;
-                if (top)
-                    SetWindowPos(h, HwndTopmost, 0, 0, 0, 0,
-                        SwpNoActivate | SwpNoSize | SwpNoMove);
-                else if (_nativeTop)
-                    SetWindowPos(h, HwndNotopmost, 0, 0, 0, 0,
-                        SwpNoActivate | SwpNoSize | SwpNoMove | SwpNoZorder);
-                _nativeTop = top;
+                // re-raise EVERY tick: the session surface raises itself above
+                // topmost floats on focus (§九-2) — z-order must apply
+                SetWindowPos(h, HwndTopmost, 0, 0, 0, 0,
+                    SwpNoActivate | SwpNoSize | SwpNoMove);
+                _nativeTop = true;
             };
             _ticker.Start();
         }
