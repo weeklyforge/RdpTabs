@@ -1335,7 +1335,7 @@ namespace RdpTabsV2
                 Background = Theme.Surface,
                 BorderBrush = Theme.Hairline,
                 BorderThickness = new Thickness(0, 0, 0, 1),
-                Padding = new Thickness(6, 0, 6, 0),
+                Padding = new Thickness(4, 0, 6, 0),   // + the strip's 8px margin = 12px, the toolbar buttons' left edge
                 Child = _tabStrip
             };
             DockPanel.SetDock(_head, Dock.Top);
@@ -1901,7 +1901,7 @@ namespace RdpTabsV2
             {
                 Content = tabPanel,
                 Padding = new Thickness(12, 4, 12, 4),
-                Margin = new Thickness(6, 4, 0, 4),
+                Margin = new Thickness(0, 4, 6, 4),   // no left margin: the first tab's text edge lines up with the toolbar buttons above (the strip's own 8px + 6px + padding pushed it right)
                 BorderThickness = new Thickness(0),
                 Cursor = Cursors.Hand
             };
@@ -1911,16 +1911,22 @@ namespace RdpTabsV2
             // logged 2026-12-18 10:32 — every x click ended in a switch).
             // Route through the button's own Click instead: the x marks the
             // press in a local flag, Click decides close vs switch.
+            // Second attempt also failed: it set e.Handled = true on the x's
+            // press, which stopped the Button from ever seeing the press, so
+            // it never raised Click and the flag was set but never read
+            // (logged 2026-12-18 10:33: x clicks produced no Click at all).
+            // The press must bubble to the Button. The x only records it.
             bool closePressed = false;
             tabClose.MouseLeftButtonDown += delegate(object s2, MouseButtonEventArgs e2)
             {
                 closePressed = true;
-                e2.Handled = true;   // keep the press from starting a drag/select elsewhere
+                Log.W("tab: x pressed on " + s.Name);
             };
             btn.Click += delegate
             {
                 bool close = closePressed;
                 closePressed = false;   // always consume: a press on the x followed by a drag-out release never fires Click, and a stale flag would close the session on the next plain tab click
+                Log.W("tab: Click on " + s.Name + " close=" + close);
                 if (close) CloseSession(s);
                 else ShowSession(s);
             };
