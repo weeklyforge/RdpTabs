@@ -730,7 +730,11 @@ namespace RdpTabsV2
                     //    A real switch-away shows another window as the foreground.
                     //    Confirmed by the user on 0.6.15: no flash on bar clicks,
                     //    the bar still hides on a real switch-away.
-                    if (MainIsForeground()) return;
+                    bool mainFore = MainIsForeground != null && MainIsForeground();
+                    if (Environment.TickCount - _inactiveSince >= InactiveGraceMs)
+                        Log.W("bar: hide-check  inactiveFor=" + (Environment.TickCount - _inactiveSince) + "ms  foregroundIsMain=" + mainFore
+                            + "  cursorY=" + WinForms.Cursor.Position.Y + "  barBottom=" + (int)((Top + _fullHeight) * _dpiM));
+                    if (mainFore) return;
                     // 2. The cursor still inside the bar counts as interacting (a
                     //    press-hold on the bar keeps the main window inactive for as
                     //    long as the button is down).
@@ -740,7 +744,14 @@ namespace RdpTabsV2
                     bool interacting = _mouseOver || cursorOnBar || WinForms.Form.ActiveForm != null && WinForms.Form.ActiveForm.Handle == HwndSourceHandle();
                     if (!interacting && Environment.TickCount - _inactiveSince >= InactiveGraceMs)
                     {
-                        if (IsVisible) { Hide(); SetNativeTop(false); }
+                        if (IsVisible)
+                        {
+                            // Keep: one line per hide is what tells "the bar was hidden" apart
+                            // from every other candidate cause of a flash (it was dropped with the
+                            // probe logging in a477574 and the next report had no evidence).
+                            Log.W("bar: HIDE  inactiveFor=" + (Environment.TickCount - _inactiveSince) + "ms  mouseOver=" + _mouseOver);
+                            Hide(); SetNativeTop(false);
+                        }
                     }
                     return;
                 }
@@ -955,6 +966,7 @@ namespace RdpTabsV2
         public void ShowNowIfHidden()
         {
             if (_closed || IsVisible || (MainVisible != null && !MainVisible())) return;
+            Log.W("bar: SHOW  (main re-activated)");
             Show();
             SetNativeTop(true);
         }
