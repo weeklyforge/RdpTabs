@@ -1308,6 +1308,8 @@ namespace RdpTabsV2
         };
         private readonly List<Session> _sessions = new List<Session>();
         private ScrollViewer _tabScroll;
+        private Button _homeTab;
+        private bool _homeActive = true;   // the start page lives in the strip's fixed first tab
         private Border _head;
         private ConnectionBarWindow _bar;
         private WinForms.NotifyIcon _tray;
@@ -1369,6 +1371,22 @@ namespace RdpTabsV2
             };
             // a narrower window can push the active tab out of the viewport
             _tabScroll.SizeChanged += delegate { EnsureTabVisible(VisibleSession()); };
+            // the fixed first tab carries the start page (the recent-connections
+            // list): before this the list was unreachable once any session was
+            // open — UpdateShellState gated it on "no sessions" (v1 semantic).
+            // User decision 2026-12-21: fixed, non-closable, selected like a tab.
+            _homeTab = new Button
+            {
+                Content = "Home",
+                Padding = new Thickness(12, 4, 12, 4),
+                Margin = new Thickness(0, 4, 6, 4),   // same geometry as a session tab
+                BorderThickness = new Thickness(0),
+                Cursor = Cursors.Hand,
+                ToolTip = "Recent connections"
+            };
+            _homeTab.Click += delegate { ShowHome(); };
+            _tabStrip.Children.Add(_homeTab);
+            StyleTabs(null);   // a fresh Button carries the system grey, not the inactive-tab white
             var actions = new StackPanel
             {
                 Orientation = Orientation.Horizontal,
@@ -1680,6 +1698,7 @@ namespace RdpTabsV2
             if (_bar != null) _bar.RemovePill(s.Server);   // bar exists only in fullscreen
             Log.W("session " + s.Name + " closed");
             if (_sessions.Count > 0) ShowSession(_sessions[_sessions.Count - 1]);
+            else ShowHome();   // last session closed: land on home (user default, 2026-12-21)
             UpdateShellState();
             RefreshBar();
         }
@@ -1818,16 +1837,25 @@ namespace RdpTabsV2
 
         private void UpdateShellState()
         {
-            bool has = _sessions.Count > 0;
             // fullscreen hides ALL shell chrome — adding a session from the
             // bar's + must not bring the tab strip back (measured 2026-12-17)
-            _surface.Visibility = has || _fullscreen ? Visibility.Visible : Visibility.Collapsed;
-            _startPage.Visibility = has || _fullscreen ? Visibility.Collapsed : Visibility.Visible;
             // the header carries "+" (the only new-session entry), so it is
             // up whenever the shell is windowed, start page included
             _head.Visibility = _fullscreen ? Visibility.Collapsed : Visibility.Visible;
+            UpdatePageVisibility();
             RefreshStartPage();
             RefreshBar();
+        }
+
+        // home vs session surface gating, split out of UpdateShellState: a tab
+        // switch flips only these two properties and must not rebuild the
+        // start page rows (RefreshStartPage) on every switch
+        private void UpdatePageVisibility()
+        {
+            Visibility surface = !_homeActive || _fullscreen ? Visibility.Visible : Visibility.Collapsed;
+            Visibility start = _homeActive && !_fullscreen ? Visibility.Visible : Visibility.Collapsed;
+            if (_surface.Visibility != surface) _surface.Visibility = surface;
+            if (_startPage.Visibility != start) _startPage.Visibility = start;
         }
 
         // rebuild pills + meter from the live session list
@@ -2034,9 +2062,40 @@ namespace RdpTabsV2
         // next layout pass: a tab created this instant has no layout yet.
         private void EnsureTabVisible(Session s)
         {
-            if (s == null || s.TabButton == null) return;
-            Button tab = s.TabButton;
-            Dispatcher.BeginInvoke(new Action(delegate { tab.BringIntoView(); }), System.Windows.Threading.DispatcherPriority.Loaded);
+            if (s == null) return;
+            EnsureTabVisible(s.TabButton);
+        }
+
+        private void EnsureTabVisible(Button tab)
+        {
+            if (tab == null) return;
+            Dispatcher.BeginInvoke(new Action(delegate
+            {
+                // the callback is deferred: the tab may have been closed and
+                // removed from the strip in the meantime (a stale SizeChanged
+                // or pre-close queue) — bail instead of TransformToAncestor
+                // off the tree
+                if (!_tabStrip.Children.Contains(tab)) return;
+                // BringIntoView scrolls minimally: picking the first session tab
+                // from an overflowed strip would leave home clipped off the left
+                // edge. While everything from home up to the tab fits the
+                // viewport, scroll all the way back instead — home stays
+                // anchored in view (measured 2026-12-21).
+                if (tab == _homeTab)
+                {
+                    _tabScroll.ScrollToHorizontalOffset(0);
+                    return;
+                }
+                Rect tabR = tab.TransformToAncestor(_tabScroll).TransformBounds(new Rect(0, 0, tab.ActualWidth, tab.ActualHeight));
+                double right = tabR.Right + _tabScroll.HorizontalOffset;   // content-space right edge
+                bool visible = tabR.Left >= 0 && tabR.Right <= _tabScroll.ActualWidth;
+                if (!visible && right <= _tabScroll.ActualWidth)
+                {
+                    _tabScroll.ScrollToHorizontalOffset(0);
+                    return;
+                }
+                tab.BringIntoView();
+            }), System.Windows.Threading.DispatcherPriority.Loaded);
         }
 
         // header glyph button (+ / fullscreen): the glyph alone at rest, a
@@ -2096,14 +2155,46 @@ namespace RdpTabsV2
                 Visibility want = o == s ? Visibility.Visible : Visibility.Hidden;
                 if (o.Host.Visibility != want) o.Host.Visibility = want;
             }
+            if (_homeActive)
+            {
+                _homeActive = false;
+                UpdatePageVisibility();
+            }
+            StyleTabs(s);
+            RefreshBar();
+            EnsureTabVisible(s);   // no-op unless the strip overflows
+        }
+
+        // the start page as a pseudo-tab: every session host hidden, home
+        // highlighted, the rows back
+        private void ShowHome()
+        {
+            if (_homeActive) return;
+            Log.W("switch -> home");
+            _homeActive = true;
+            foreach (Session o in _sessions)
+            {
+                if (o.Host.Visibility != Visibility.Hidden) o.Host.Visibility = Visibility.Hidden;
+            }
+            StyleTabs(null);
+            UpdatePageVisibility();
+            EnsureTabVisible(_homeTab);
+        }
+
+        // one styling pass over every button in the strip, home included:
+        // the active entry (a session, or home with active == null) is bold
+        // accent, the rest white. Writes only what changed (flicker rule,
+        // knowledge note §九-13).
+        private void StyleTabs(Session active)
+        {
             foreach (object b in _tabStrip.Children)
             {
                 var bt = b as Button;
                 if (bt == null) continue;
-                bool active = bt == s.TabButton;
-                FontWeight fw = active ? FontWeights.Bold : FontWeights.Normal;
-                Brush back = active ? Accent : Brushes.White;
-                Brush fore = active ? Brushes.White : Brushes.Black;
+                bool on = active == null ? bt == _homeTab : bt == active.TabButton;
+                FontWeight fw = on ? FontWeights.Bold : FontWeights.Normal;
+                Brush back = on ? Accent : Brushes.White;
+                Brush fore = on ? Brushes.White : Brushes.Black;
                 if (bt.FontWeight != fw) bt.FontWeight = fw;
                 if (!ReferenceEquals(bt.Background, back)) bt.Background = back;
                 if (!ReferenceEquals(bt.Foreground, fore)) bt.Foreground = fore;
@@ -2113,11 +2204,9 @@ namespace RdpTabsV2
             foreach (Session o in _sessions)
             {
                 if (o.TabLatencyText == null) continue;
-                Brush dim = o == s ? TabLatencyOnAccent : Theme.InkDim;
+                Brush dim = active != null && o == active ? TabLatencyOnAccent : Theme.InkDim;
                 if (!ReferenceEquals(o.TabLatencyText.Foreground, dim)) o.TabLatencyText.Foreground = dim;
             }
-            RefreshBar();
-            EnsureTabVisible(s);   // no-op unless the strip overflows
         }
         private static readonly Brush TabLatencyOnAccent = new SolidColorBrush(Color.FromArgb(0xB8, 0xff, 0xff, 0xff));
 
@@ -2318,11 +2407,20 @@ namespace RdpTabsV2
             }
         }
 
+        // home has no fullscreen meaning: fullscreen lands on the most recent
+        // session (user-confirmed default, 2026-12-21); with no session open
+        // the surface stays the black backdrop it has always been
+        private void LeaveHomeForFullscreen()
+        {
+            if (_homeActive && _sessions.Count > 0) ShowSession(_sessions[_sessions.Count - 1]);
+        }
+
         private void ToggleFullscreen()
         {
             _fullscreen = !_fullscreen;
             if (_fullscreen)
             {
+                LeaveHomeForFullscreen();
                 _prevStyle = WindowStyle;
                 _prevResize = ResizeMode;
                 _prevLeft = Left; _prevTop = Top; _prevWidth = Width; _prevHeight = Height;

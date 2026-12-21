@@ -57,7 +57,21 @@ namespace RdpTabsV2
 
         static object Call(object o, string name, params object[] args)
         {
-            MethodInfo m = o.GetType().GetMethod(name, BindingFlags.Instance | BindingFlags.NonPublic);
+            MethodInfo m = null;
+            foreach (MethodInfo c in o.GetType().GetMethods(BindingFlags.Instance | BindingFlags.NonPublic))
+            {
+                if (c.Name != name) continue;
+                ParameterInfo[] p = c.GetParameters();
+                if (p.Length != args.Length) continue;
+                bool ok = true;
+                for (int i = 0; i < p.Length; i++)
+                {
+                    if (args[i] == null) { if (p[i].ParameterType.IsValueType) ok = false; }
+                    else if (!p[i].ParameterType.IsAssignableFrom(args[i].GetType())) ok = false;
+                    if (!ok) break;
+                }
+                if (ok) { m = c; break; }
+            }
             if (m == null) throw new MissingMethodException(o.GetType().Name, name);
             try { return m.Invoke(o, args); }
             catch (TargetInvocationException ex) { throw ex.InnerException ?? ex; }
@@ -169,6 +183,7 @@ namespace RdpTabsV2
             Console.WriteLine("window " + R(root.ActualWidth) + " x " + R(root.ActualHeight) + " DIP");
 
             Border plus = null, fs = null;
+            Button home = null;
             Rect rp = Rect.Empty, rf = Rect.Empty;
 
             Section("1 one header row, no status bar", delegate
@@ -199,10 +214,19 @@ namespace RdpTabsV2
 
             StackPanel strip = (StackPanel)Field(w, "_tabStrip");
 
-            Section("3 start page state", delegate
+            Section("3 the fixed home tab", delegate
             {
-                Assert(strip.Children.Count == 0, "no tabs");
-                Assert(head != null && head.Visibility == Visibility.Visible, "header row is up on the start page (it carries +)");
+                home = (Button)Field(w, "_homeTab");
+                Assert(home != null, "the home tab exists");
+                if (home == null) return;
+                Assert(strip.Children.Count == 1 && strip.Children[0] == home, "home is the strip's first and only entry before sessions");
+                Assert(home.Content as string == "Home", "the home tab reads Home; string content means no close glyph");
+                Assert((home.ToolTip as string) == "Recent connections", "the home tooltip names what it shows");
+                Assert(IsAccent(home), "home is the selected tab at startup");
+                FrameworkElement start = (FrameworkElement)Field(w, "_startPage");
+                FrameworkElement surface = (FrameworkElement)Field(w, "_surface");
+                Assert(start.Visibility == Visibility.Visible && surface.Visibility == Visibility.Collapsed, "the start page is up under home");
+                Assert(head.Visibility == Visibility.Visible, "the header row is up");
             });
 
             List<Session> tabs = new List<Session>();
@@ -212,18 +236,17 @@ namespace RdpTabsV2
             {
                 for (int i = 1; i <= 12; i++) { Session s = Fake("10.0.0." + i); tabs.Add(s); Call(w, "AddTab", s); }
                 w.UpdateLayout(); Pump(w.Dispatcher); w.UpdateLayout();
-                Assert(strip.Children.Count == 12, "12 tabs added (strip has " + strip.Children.Count + ")");
+                Assert(strip.Children.Count == 13, "12 tabs added after home (strip has " + strip.Children.Count + ")");
                 scroll = Find<ScrollViewer>(root);
                 Assert(scroll != null, "tab strip sits inside a ScrollViewer");
                 if (scroll == null) return;
                 Console.WriteLine("      viewport " + R(scroll.ActualWidth) + " DIP, scrollable " + R(scroll.ScrollableWidth) + " DIP");
                 Assert(scroll.ScrollableWidth > 0, "12 tabs overflow a 600 DIP window");
                 Assert(scroll.HorizontalOffset == 0, "the strip starts at the left");
-                Session first = tabs[0];
-                Rect firstTab = RectIn(first.TabButton, root);
-                Assert(Math.Abs(firstTab.Left - 12) < 0.01, "the first tab starts 12 DIP from the left edge (actual " + R(firstTab.Left) + ")");
+                Rect homeRect = RectIn(home, root);
+                Assert(Math.Abs(homeRect.Left - 12) < 0.01, "the home tab starts 12 DIP from the left edge (actual " + R(homeRect.Left) + ")");
                 // the text line is 15.96 DIP, so the tab measures 23.96, not a round 24
-                Assert(Math.Abs(firstTab.Top - 6) < 0.1 && Math.Abs(firstTab.Height - 24) < 0.1, "the tab is 24 DIP tall and centred in the row (top " + R(firstTab.Top) + ", height " + R(firstTab.Height) + ")");
+                Assert(Math.Abs(homeRect.Top - 6) < 0.1 && Math.Abs(homeRect.Height - 24) < 0.1, "the home tab is 24 DIP tall and centred in the row (top " + R(homeRect.Top) + ", height " + R(homeRect.Height) + ")");
                 Assert(plus != null && RectIn(plus, root) == rp, "the buttons did not move when the tabs overflowed");
                 Assert(plus != null && RectIn(scroll, root).Right <= RectIn(plus, root).Left + 0.01, "the tab viewport stops before the buttons");
                 Assert(!Inside(scroll, tabs[11].TabButton), "the last tab is out of view before scrolling");
@@ -253,7 +276,8 @@ namespace RdpTabsV2
                 }
 
                 Call(w, "EnsureTabVisible", tabs[0]); Pump(w.Dispatcher); w.UpdateLayout();
-                Assert(scroll.HorizontalOffset == 0 && Inside(scroll, tabs[0].TabButton), "EnsureTabVisible returns to the first tab, left inset included");
+                Assert(scroll.HorizontalOffset == 0, "scrolling back to the first session tab re-anchors home at offset 0 (offset " + R(scroll.HorizontalOffset) + ")");
+                Assert(Inside(scroll, tabs[0].TabButton) && Inside(scroll, home), "the first session tab and home are both in view");
             });
 
             Section("5 a narrower window keeps the active tab in view", delegate
@@ -286,6 +310,8 @@ namespace RdpTabsV2
             Section("7 tab click / close still behave", delegate
             {
                 Session a = Fake("click-a"), b = Fake("click-b");
+                List<Session> sessions7 = (List<Session>)Field(w, "_sessions");
+                sessions7.Add(a); sessions7.Add(b);   // real sessions live here (AddSession); the close flow reads it
                 Call(w, "AddTab", a); Call(w, "AddTab", b); w.UpdateLayout();
                 a.TabButton.RaiseEvent(new RoutedEventArgs(Button.ClickEvent, a.TabButton));
                 Assert(IsAccent(a.TabButton) && !IsAccent(b.TabButton), "plain click switches to the tab");
@@ -298,19 +324,44 @@ namespace RdpTabsV2
                 b.TabButton.RaiseEvent(new RoutedEventArgs(Button.ClickEvent, b.TabButton));
                 Assert(!strip.Children.Contains(b.TabButton), "press on x + click closes the tab");
                 Assert(strip.Children.Contains(a.TabButton), "...and only that tab");
+                Assert(!IsAccent(home), "the home tab yields the highlight to a session");
+                home.RaiseEvent(new RoutedEventArgs(Button.ClickEvent, home));
+                w.UpdateLayout();
+                Assert(IsAccent(home) && !IsAccent(a.TabButton), "clicking home takes the highlight back");
+                Call(w, "CloseSession", a);
+                Assert(!strip.Children.Contains(a.TabButton), "closing the last session removes its tab");
+                Assert(IsAccent(home), "closing the last session lands on home");
+                FrameworkElement start7 = (FrameworkElement)Field(w, "_startPage");
+                Assert(start7.Visibility == Visibility.Visible, "...and the start page is back");
             });
 
-            Section("8 fullscreen gating and the log mirror", delegate
+            Section("8 fullscreen gating, home landing, log mirror", delegate
             {
                 Assert(head != null, "header row exists");
                 if (head == null) return;
+                // fullscreen landing: home yields to the most recent session
+                List<Session> sessions = (List<Session>)Field(w, "_sessions");
+                Session land = Fake("fs-land");
+                Call(w, "AddTab", land);
+                sessions.Add(land);
+                SetField(w, "_homeActive", true);
+                Call(w, "LeaveHomeForFullscreen");
+                Assert(land.Host.Visibility == Visibility.Visible, "entering fullscreen from home lands on the most recent session");
+                Assert(!IsAccent(home) && IsAccent(land.TabButton), "...and the highlight moved with it");
+                SetField(w, "_homeActive", true); Call(w, "UpdateShellState");   // back to home for the gating checks
                 SetField(w, "_fullscreen", true); Call(w, "UpdateShellState");
                 Assert(head.Visibility == Visibility.Collapsed, "fullscreen: header row hidden");
+                FrameworkElement start8 = (FrameworkElement)Field(w, "_startPage");
+                FrameworkElement surface8 = (FrameworkElement)Field(w, "_surface");
+                Assert(start8.Visibility == Visibility.Collapsed && surface8.Visibility == Visibility.Visible, "fullscreen: the start page is down, the surface is up");
                 // switching sessions in fullscreen still reaches EnsureTabVisible
                 Call(w, "EnsureTabVisible", longS); Pump(w.Dispatcher); w.UpdateLayout();
                 Assert(true, "EnsureTabVisible on the collapsed header is harmless");
                 SetField(w, "_fullscreen", false); Call(w, "UpdateShellState");
                 Assert(head.Visibility == Visibility.Visible, "windowed again: header row back");
+                Assert(start8.Visibility == Visibility.Visible, "windowed again: home still selected, the start page is back");
+                sessions.Remove(land);
+                strip.Children.Remove(land.TabButton);
                 Assert(typeof(Log).GetField("Sink", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static) == null, "no log mirror hook left in Log");
             });
 
@@ -330,8 +381,8 @@ namespace RdpTabsV2
         {
             ScrollViewer scroll = Find<ScrollViewer>(root);
             var strip = (StackPanel)typeof(MainWindow).GetField("_tabStrip", BindingFlags.Instance | BindingFlags.NonPublic).GetValue(w);
-            if (scroll == null || strip.Children.Count == 0) return;
-            ((Button)strip.Children[0]).RaiseEvent(new RoutedEventArgs(Button.ClickEvent, strip.Children[0]));
+            if (scroll == null || strip.Children.Count < 2) return;
+            ((Button)strip.Children[1]).RaiseEvent(new RoutedEventArgs(Button.ClickEvent, strip.Children[1]));   // [0] is home; select a session tab
             const double width = 600, scale = 2;
             int y = 0;
             var dv = new DrawingVisual();
