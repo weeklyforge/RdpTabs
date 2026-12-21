@@ -21,7 +21,6 @@ namespace RdpTabsV2
     internal static class Log
     {
         private static readonly object Gate = new object();
-        public static Action<string> Sink;   // status bar updater (UI thread)
         private static readonly string Path =
             System.IO.Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "v2.log");
 
@@ -29,8 +28,6 @@ namespace RdpTabsV2
         {
             string line = DateTime.Now.ToString("HH:mm:ss.fff") + "  " + s;
             try { lock (Gate) System.IO.File.AppendAllText(Path, line + "\r\n"); } catch { }
-            Action<string> sink = Sink;
-            if (sink != null) sink(s);
         }
     }
 
@@ -1300,21 +1297,18 @@ namespace RdpTabsV2
         private const int DispidOnAuthWarningDismissed = 19;
 
         private readonly Grid _surface = new Grid();
+        // the tab strip lives inside _tabScroll: it is as wide as its tabs,
+        // the viewport clips the rest (a bare StackPanel clipped the overflow
+        // with no way to reach those tabs)
         private readonly StackPanel _tabStrip = new StackPanel
         {
             Orientation = Orientation.Horizontal,
-            Margin = new Thickness(8, 4, 8, 4)
+            VerticalAlignment = VerticalAlignment.Center,
+            Margin = new Thickness(0, 0, 8, 0)   // 8 before the action buttons
         };
         private readonly List<Session> _sessions = new List<Session>();
-        private readonly TextBlock _status = new TextBlock
-        {
-            Margin = new Thickness(8, 3, 8, 3),
-            TextTrimming = TextTrimming.CharacterEllipsis,
-            Foreground = new SolidColorBrush(Color.FromRgb(0x44, 0x44, 0x44))
-        };
-        private StackPanel _tool;
+        private ScrollViewer _tabScroll;
         private Border _head;
-        private Border _statusBorder;
         private ConnectionBarWindow _bar;
         private WinForms.NotifyIcon _tray;
         private bool _forceExit;
@@ -1346,62 +1340,57 @@ namespace RdpTabsV2
 
             var root = new DockPanel();
 
-            _tool = new StackPanel
+            // one header row for windowed mode: tabs on the left, scrolling
+            // when they outgrow the row; the two actions pinned on the right
+            // so they stay reachable. The row also carries "+", the only way
+            // to open the connect dialog, so it stays up on the start page.
+            // It replaces the toolbar row + the tab band (two full rows,
+            // empty on the right) and the status bar (a mirror of v2.log's
+            // last line); layout confirmed by the user 2026-12-21.
+            _tabScroll = new ScrollViewer
+            {
+                // the tabs' 12 left inset sits outside the viewport: scrolling
+                // back to the first tab then ends at offset 0. Inside the
+                // strip, BringIntoView lined that tab up with the viewport's
+                // edge and the inset was scrolled away (measured 2026-12-21)
+                Margin = new Thickness(12, 0, 0, 0),
+                HorizontalScrollBarVisibility = ScrollBarVisibility.Hidden,
+                VerticalScrollBarVisibility = ScrollBarVisibility.Disabled,
+                Content = _tabStrip
+            };
+            // the wheel scrolls the strip sideways: ScrollViewer does not turn
+            // the wheel into horizontal scrolling on its own here (measured
+            // 2026-12-21 with a raised wheel event: the offset did not move)
+            _tabScroll.PreviewMouseWheel += delegate(object s2, MouseWheelEventArgs e2)
+            {
+                if (_tabScroll.ScrollableWidth <= 0) return;
+                _tabScroll.ScrollToHorizontalOffset(_tabScroll.HorizontalOffset - e2.Delta);
+                e2.Handled = true;
+            };
+            // a narrower window can push the active tab out of the viewport
+            _tabScroll.SizeChanged += delegate { EnsureTabVisible(VisibleSession()); };
+            var actions = new StackPanel
             {
                 Orientation = Orientation.Horizontal,
-                Margin = new Thickness(8)
+                VerticalAlignment = VerticalAlignment.Center,
+                Margin = new Thickness(0, 0, 6, 0)
             };
-            var add = new Button
-            {
-                Content = "New session",
-                Padding = new Thickness(14, 5, 14, 5),
-                Margin = new Thickness(4),
-                Background = Theme.Accent,
-                Foreground = Brushes.White,
-                BorderThickness = new Thickness(0),
-                Cursor = Cursors.Hand
-            };
-            add.Click += delegate { OpenConnect(); };
-            _tool.Children.Add(add);
-            var fs = new Button
-            {
-                Content = "Toggle fullscreen",
-                Padding = new Thickness(14, 5, 14, 5),
-                Margin = new Thickness(4),
-                Background = Brushes.White,
-                Foreground = Theme.Ink,
-                BorderBrush = Theme.Hairline,
-                BorderThickness = new Thickness(1),
-                Cursor = Cursors.Hand
-            };
-            fs.Click += delegate { ToggleFullscreen(); };
-            _tool.Children.Add(fs);
-            DockPanel.SetDock(_tool, Dock.Top);
-            root.Children.Add(_tool);
-
-            // session tab strip: a white band with breathing room above the
-            // session (the tabs used to sit right on the remote taskbar)
+            actions.Children.Add(MakeHeaderGlyph("+", "Segoe UI", 14, FontWeights.SemiBold, "New session", delegate { OpenConnect(); }));
+            actions.Children.Add(MakeHeaderGlyph("", "Segoe MDL2 Assets", 13, FontWeights.Normal, "Toggle fullscreen", delegate { ToggleFullscreen(); }));
+            var row = new DockPanel();
+            DockPanel.SetDock(actions, Dock.Right);
+            row.Children.Add(actions);
+            row.Children.Add(_tabScroll);
             _head = new Border
             {
                 Background = Theme.Surface,
                 BorderBrush = Theme.Hairline,
                 BorderThickness = new Thickness(0, 0, 0, 1),
-                Padding = new Thickness(4, 0, 6, 0),   // + the strip's 8px margin = 12px, the toolbar buttons' left edge
-                Child = _tabStrip
+                Height = 37,   // 36 of row + the hairline
+                Child = row
             };
             DockPanel.SetDock(_head, Dock.Top);
             root.Children.Add(_head);
-
-            // status bar
-            _statusBorder = new Border
-            {
-                Background = Theme.Surface,
-                BorderBrush = Theme.Hairline,
-                BorderThickness = new Thickness(0, 1, 0, 0),
-                Child = _status
-            };
-            DockPanel.SetDock(_statusBorder, Dock.Bottom);
-            root.Children.Add(_statusBorder);
 
             // RDP surface area: all session hosts stacked, one visible; the
             // start page replaces it while no session is open
@@ -1424,8 +1413,6 @@ namespace RdpTabsV2
             _startPage.Children.Add(_startRows);
             RefreshStartPage();
             UpdateShellState();
-
-            Log.Sink = delegate(string s) { _status.Text = s; };
 
             // fullscreen topmost follows the foreground (v1 SetTopmost
             // semantic): while the session owns the foreground it is a true
@@ -1836,9 +1823,9 @@ namespace RdpTabsV2
             // bar's + must not bring the tab strip back (measured 2026-12-17)
             _surface.Visibility = has || _fullscreen ? Visibility.Visible : Visibility.Collapsed;
             _startPage.Visibility = has || _fullscreen ? Visibility.Collapsed : Visibility.Visible;
-            _head.Visibility = has && !_fullscreen ? Visibility.Visible : Visibility.Collapsed;
-            _statusBorder.Visibility = has && !_fullscreen ? Visibility.Visible : Visibility.Collapsed;
-            _tool.Visibility = _fullscreen ? Visibility.Collapsed : Visibility.Visible;
+            // the header carries "+" (the only new-session entry), so it is
+            // up whenever the shell is windowed, start page included
+            _head.Visibility = _fullscreen ? Visibility.Collapsed : Visibility.Visible;
             RefreshStartPage();
             RefreshBar();
         }
@@ -1945,11 +1932,45 @@ namespace RdpTabsV2
             _surface.Children.Add(host);
             _sessions.Add(s);
 
+            AddTab(s);
+
+            Log.W("session " + name + " created for '" + server + "' config: " + s.Config.Serialize());
+            if (_bar != null) _bar.EnsurePill(server);   // bar exists only in fullscreen
+            ShowSession(s);
+            UpdateShellState();
+            RefreshBar();
+
+            s.ResizeTimer = new WinForms.Timer { Interval = 300 };
+            s.ResizeTimer.Tick += delegate { s.ResizeTimer.Stop(); UpdateRemoteSize(s); };
+
+            bool started = false;
+            host.Loaded += delegate
+            {
+                if (started) return;
+                started = true;
+                Dispatcher.BeginInvoke(new Action(delegate
+                {
+                    ConfigureAndConnect(s);
+                }), System.Windows.Threading.DispatcherPriority.Background);
+            };
+        }
+
+        // One tab per session, added to the strip. A DockPanel hosts the three
+        // parts so the name gets whatever width is left under the 240 cap and
+        // trims with an ellipsis: a horizontal StackPanel measures its children
+        // with no width limit, so nothing would trim.
+        private void AddTab(Session s)
+        {
             // one tab = name + latency + close, inside a single button (the
             // old layout had the name and a separate square x button side by
             // side, with a gap between them). Content elements are created
             // once; UpdateTabText patches the latency TextBlock in place.
-            var tabName = new TextBlock { Text = server, VerticalAlignment = VerticalAlignment.Center };
+            var tabName = new TextBlock
+            {
+                Text = s.Server,
+                VerticalAlignment = VerticalAlignment.Center,
+                TextTrimming = TextTrimming.CharacterEllipsis
+            };
             var tabLatency = new TextBlock
             {
                 VerticalAlignment = VerticalAlignment.Center,
@@ -1964,15 +1985,19 @@ namespace RdpTabsV2
                 VerticalAlignment = VerticalAlignment.Center,
                 Opacity = 0.55
             };
-            var tabPanel = new StackPanel { Orientation = Orientation.Horizontal };
-            tabPanel.Children.Add(tabName);
-            tabPanel.Children.Add(tabLatency);
+            var tabPanel = new DockPanel();
+            DockPanel.SetDock(tabClose, Dock.Right);      // docked first: the rightmost slot
+            DockPanel.SetDock(tabLatency, Dock.Right);
             tabPanel.Children.Add(tabClose);
+            tabPanel.Children.Add(tabLatency);
+            tabPanel.Children.Add(tabName);               // last child fills what is left
             var btn = new Button
             {
                 Content = tabPanel,
                 Padding = new Thickness(12, 4, 12, 4),
-                Margin = new Thickness(0, 4, 6, 4),   // no left margin: the first tab's text edge lines up with the toolbar buttons above (the strip's own 8px + 6px + padding pushed it right)
+                Margin = new Thickness(0, 4, 6, 4),   // no left margin: the first tab starts at the strip's left edge
+                MaxWidth = 240,                       // a long host name must not take the whole strip
+                ToolTip = s.Server,                   // the full name when the tab trims it
                 BorderThickness = new Thickness(0),
                 Cursor = Cursors.Hand
             };
@@ -2002,26 +2027,62 @@ namespace RdpTabsV2
             s.TabButton = btn;
             s.TabLatencyText = tabLatency;
             _tabStrip.Children.Add(btn);
+        }
 
-            Log.W("session " + name + " created for '" + server + "' config: " + s.Config.Serialize());
-            if (_bar != null) _bar.EnsurePill(server);   // bar exists only in fullscreen
-            ShowSession(s);
-            UpdateShellState();
-            RefreshBar();
+        // scroll the session's tab into the visible part of the strip; a tab
+        // that is already fully visible does not scroll. Deferred to after the
+        // next layout pass: a tab created this instant has no layout yet.
+        private void EnsureTabVisible(Session s)
+        {
+            if (s == null || s.TabButton == null) return;
+            Button tab = s.TabButton;
+            Dispatcher.BeginInvoke(new Action(delegate { tab.BringIntoView(); }), System.Windows.Threading.DispatcherPriority.Loaded);
+        }
 
-            s.ResizeTimer = new WinForms.Timer { Interval = 300 };
-            s.ResizeTimer.Tick += delegate { s.ResizeTimer.Stop(); UpdateRemoteSize(s); };
-
-            bool started = false;
-            host.Loaded += delegate
+        // header glyph button (+ / fullscreen): the glyph alone at rest, a
+        // soft rounded highlight on hover, the fullscreen bar's pills in the
+        // light theme. It fires on a completed click (press and release
+        // inside), not on the press: fullscreen puts the session under the
+        // cursor at once, and a release landing there is not ours to send.
+        private static Border MakeHeaderGlyph(string glyph, string fontFamily, double size, FontWeight weight, string tooltip, Action click)
+        {
+            var g = new TextBlock
             {
-                if (started) return;
-                started = true;
-                Dispatcher.BeginInvoke(new Action(delegate
-                {
-                    ConfigureAndConnect(s);
-                }), System.Windows.Threading.DispatcherPriority.Background);
+                Text = glyph,
+                FontFamily = new FontFamily(fontFamily),
+                FontSize = size,
+                FontWeight = weight,
+                Foreground = Theme.Ink,
+                HorizontalAlignment = HorizontalAlignment.Center,
+                VerticalAlignment = VerticalAlignment.Center
             };
+            var b = new Border
+            {
+                CornerRadius = new CornerRadius(5),
+                Background = Brushes.Transparent,
+                Width = 30,
+                Height = 26,
+                Margin = new Thickness(2, 0, 2, 0),   // 4 between the two pills
+                Child = g,
+                ToolTip = tooltip,
+                Cursor = Cursors.Hand
+            };
+            bool pressed = false;
+            b.MouseLeftButtonDown += delegate(object s2, MouseButtonEventArgs e2)
+            {
+                pressed = true;
+                e2.Handled = true;
+            };
+            b.MouseLeftButtonUp += delegate(object s2, MouseButtonEventArgs e2)
+            {
+                if (!pressed) return;
+                pressed = false;
+                e2.Handled = true;
+                if (click != null) click();
+            };
+            b.MouseEnter += delegate { b.Background = Theme.RowHover; };
+            b.MouseLeave += delegate { pressed = false; b.Background = Brushes.Transparent; };
+            return b;
         }
 
         private void ShowSession(Session s)
@@ -2056,6 +2117,7 @@ namespace RdpTabsV2
                 if (!ReferenceEquals(o.TabLatencyText.Foreground, dim)) o.TabLatencyText.Foreground = dim;
             }
             RefreshBar();
+            EnsureTabVisible(s);   // no-op unless the strip overflows
         }
         private static readonly Brush TabLatencyOnAccent = new SolidColorBrush(Color.FromArgb(0xB8, 0xff, 0xff, 0xff));
 
