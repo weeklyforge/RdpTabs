@@ -624,7 +624,7 @@ namespace RdpTabsV2
                 f.ConnectStarted = true;   // no network inside the check
                 Pump(w.Dispatcher); w.UpdateLayout();
                 string log = ReadLogFrom(logPath, mark);
-                string needle = f.Name + " ax focus nudge";
+                string needle = f.Name + " ax repaint nudge";
                 int count = log.Split(new[] { needle }, StringSplitOptions.None).Length - 1;
                 Assert(count == 1, "AddSession alone nudged the new session (found " + count + ")");
                 Call(w, "ShowSession", f); w.UpdateLayout(); Pump(w.Dispatcher);
@@ -633,6 +633,37 @@ namespace RdpTabsV2
                 Assert(count >= 2, "ShowSession nudges the shown session's control (found " + count + ")");
                 Call(w, "ShowSession", tabs[0]); w.UpdateLayout(); Pump(w.Dispatcher);
                 Assert(true, "ShowSession on a control-less fake does not throw");
+            });
+
+            Section("13 bar close with no sessions", delegate
+            {
+                List<Session> sessions13 = (List<Session>)Field(w, "_sessions");
+                // empty fullscreen: the bar X must leave fullscreen (it used
+                // to be a silent no-op: CloseSession(VisibleSession()) with
+                // VisibleSession()==null returned at once)
+                SetField(w, "_fullscreen", true);
+                Call(w, "UpdateShellState");
+                Assert(head.Visibility == Visibility.Collapsed, "fullscreen up: header hidden");
+                Call(w, "CloseActiveOrLeaveFullscreen");
+                Assert((bool)Field(w, "_fullscreen") == false, "the bar X with no sessions exits fullscreen");
+                Assert(head.Visibility == Visibility.Visible, "...and the windowed header is back");
+                // the test never entered fullscreen for real, so the saved
+                // geometry is zeros — put the off-screen window back
+                w.Left = -20000; w.Top = -20000; w.Width = 600; w.Height = 300;
+                w.UpdateLayout();
+                // with a session on screen the X closes it and stays fullscreen
+                SetField(w, "_fullscreen", true);
+                Call(w, "UpdateShellState");
+                Session z = Fake("bar-close.host");
+                Call(w, "AddTab", z);
+                sessions13.Add(z);
+                z.Host.Visibility = Visibility.Visible;   // VisibleSession reads this
+                Call(w, "CloseActiveOrLeaveFullscreen");
+                Assert((bool)Field(w, "_fullscreen") == true, "with a session on screen the X does not leave fullscreen");
+                Assert(!sessions13.Contains(z), "the X closed the shown session");
+                Assert(!strip.Children.Contains(z.TabButton), "...and removed its tab");
+                SetField(w, "_fullscreen", false);
+                Call(w, "UpdateShellState");
             });
 
             try { Snapshot(w, root, System.IO.Path.Combine(dir, "header.png")); }
