@@ -1327,6 +1327,22 @@ namespace RdpTabsV2
         private WinForms.NotifyIcon _tray;
         private bool _forceExit;
         private WinForms.Timer _latencyTimer;
+        // start page per-row latency tails (v2 0.6.24): probe state outlives
+        // the row rebuild; the tail TextBlock is re-registered on every
+        // RefreshStartPage and patched in place — a probe never rebuilds a row
+        private WinForms.Timer _homeLatencyTimer;
+        private readonly Dictionary<string, HomeLatency> _homeLatency =
+            new Dictionary<string, HomeLatency>(StringComparer.OrdinalIgnoreCase);
+
+        // one saved entry's probe state: Ms -1 = not probed yet, -2 = no
+        // answer, >= 0 = round-trip ms; Text is the row's tail element
+        private sealed class HomeLatency
+        {
+            public int Ms = -1;
+            public System.Net.IPAddress Ip;
+            public bool Busy;
+            public TextBlock Text;
+        }
         private DateTime _lastEsc = DateTime.MinValue;
         private readonly StackPanel _startPage = new StackPanel { Margin = new Thickness(24) };
         private readonly StackPanel _startRows = new StackPanel();
@@ -1501,6 +1517,13 @@ namespace RdpTabsV2
             _latencyTimer = new WinForms.Timer { Interval = 3000 };
             _latencyTimer.Tick += delegate { TickLatency(); };
             _latencyTimer.Start();
+
+            // 10s ICMP probe for the start page's rows (v2 0.6.24): gated on
+            // the start page being the visible surface — a session tab means
+            // zero probe traffic (TickHomeLatency returns at once)
+            _homeLatencyTimer = new WinForms.Timer { Interval = 10000 };
+            _homeLatencyTimer.Tick += delegate { TickHomeLatency(true); };
+            _homeLatencyTimer.Start();
         }
 
         private static string Describe(object o)
@@ -1650,6 +1673,61 @@ namespace RdpTabsV2
             }, s);
         }
 
+        // start page tails (v2 0.6.24): while the start page is the visible
+        // surface, probe every saved entry. probeKnown = the 10s round (every
+        // entry) vs a rebuild's catch-up round (entries with no result yet).
+        // A probe never touches the row tree: it patches the tail TextBlock in
+        // place (flicker rule, 2026-12-18).
+        private void TickHomeLatency(bool probeKnown)
+        {
+            if (!_homeActive || _fullscreen) return;
+            foreach (string server in new List<string>(_homeLatency.Keys))
+            {
+                HomeLatency hl;
+                if (!_homeLatency.TryGetValue(server, out hl)) continue;
+                if (hl.Text == null) continue;              // no row on screen
+                if (hl.Busy) continue;                       // previous probe still running
+                if (!probeKnown && hl.Ms != -1) continue;    // already has a result
+                hl.Busy = true;
+                System.Threading.ThreadPool.QueueUserWorkItem(delegate
+                {
+                    System.Net.IPAddress ip = hl.Ip;
+                    if (ip == null) ip = ResolveLatencyIp(server);
+                    int ms = ip == null ? -2 : LatencyPing.Echo(ip);
+                    // on the start page any failed probe reads the same as an
+                    // unresolvable host (--): "cannot reach it" beats "blank"
+                    if (ms == -1) ms = -2;
+                    try
+                    {
+                        Dispatcher.BeginInvoke(new Action(delegate
+                        {
+                            hl.Busy = false;
+                            hl.Ip = ip;
+                            hl.Ms = ms;
+                            ApplyHomeLatencyText(hl);
+                        }), System.Windows.Threading.DispatcherPriority.Background);
+                    }
+                    catch (System.ObjectDisposedException) { }
+                    catch (InvalidOperationException) { }
+                });
+            }
+        }
+
+        // same two-tone tail semantics as the session tabs: >= 0 shows Nms,
+        // 0 shows <1ms, -2 shows --, unknown shows nothing
+        private void ApplyHomeLatencyText(HomeLatency hl)
+        {
+            TextBlock tb = hl.Text;
+            if (tb == null) return;
+            string text;
+            if (hl.Ms >= 0) text = (hl.Ms == 0 ? "<1" : hl.Ms.ToString()) + "ms";
+            else if (hl.Ms == -2) text = "--";
+            else text = null;
+            if (text == null) { tb.Visibility = Visibility.Collapsed; return; }
+            tb.Visibility = Visibility.Visible;
+            if (tb.Text != text) tb.Text = text;
+        }
+
         private static System.Net.IPAddress ResolveLatencyIp(string server)
         {
             System.Net.IPAddress ip;
@@ -1721,8 +1799,10 @@ namespace RdpTabsV2
         private void RefreshStartPage()
         {
             _startRows.Children.Clear();
+            var live = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             foreach (HistoryStore.Entry e in HistoryStore.Load())
             {
+                live.Add(e.Server);
                 var row = new Border
                 {
                     Padding = new Thickness(14, 10, 14, 10),
@@ -1818,6 +1898,26 @@ namespace RdpTabsV2
                         RefreshStartPage();
                     }
                 };
+                // the latency tail leads the right-hand stack: resident (no
+                // hover needed), left of the timestamp; Edit/Delete pop in
+                // between it and the timestamp on hover
+                var latencyLabel = new TextBlock
+                {
+                    Foreground = Brushes.Gray,
+                    FontSize = 11,
+                    VerticalAlignment = VerticalAlignment.Center,
+                    Margin = new Thickness(0, 0, 12, 0),
+                    Visibility = Visibility.Collapsed
+                };
+                HomeLatency hl;
+                if (!_homeLatency.TryGetValue(e.Server, out hl))
+                {
+                    hl = new HomeLatency();
+                    _homeLatency[e.Server] = hl;
+                }
+                hl.Text = latencyLabel;
+                ApplyHomeLatencyText(hl);   // a rebuilt row shows the result it already had
+                right.Children.Add(latencyLabel);
                 right.Children.Add(editLabel);
                 right.Children.Add(deleteLabel);
                 right.Children.Add(new TextBlock
@@ -1856,6 +1956,17 @@ namespace RdpTabsV2
                     Text = "No saved connections yet — connect once and it lands here.",
                     Foreground = Brushes.Gray
                 });
+            // drop probe state for deleted entries; entries with no result yet
+            // (first paint, a fresh save) probe at once instead of waiting 10s
+            var stale = new List<string>();
+            foreach (string server in _homeLatency.Keys)
+                if (!live.Contains(server)) stale.Add(server);
+            foreach (string server in stale)
+            {
+                _homeLatency[server].Text = null;   // an in-flight probe patches a detached element, harmlessly
+                _homeLatency.Remove(server);
+            }
+            TickHomeLatency(false);
         }
 
         private void UpdateShellState()
@@ -2202,6 +2313,9 @@ namespace RdpTabsV2
             StyleTabs(null);
             UpdatePageVisibility();
             EnsureTabVisible(_homeTab);
+            // landing on home starts a fresh probe round at once (the tails
+            // kept their last result while a session tab was up)
+            TickHomeLatency(true);
         }
 
         // one styling pass over every button in the strip, home included:
