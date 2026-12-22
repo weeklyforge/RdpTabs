@@ -461,6 +461,81 @@ namespace RdpTabsV2
                 Assert(lat.Count > 0, "probe states survived the gating check");
             });
 
+            Section("10 lost-connection state machine", delegate
+            {
+                List<Session> sessions10 = (List<Session>)Field(w, "_sessions");
+                Panel surface10 = (Panel)Field(w, "_surface");
+                // a real AddSession: the overlay, the timer and the tab all
+                // come from the production wiring. ConnectStarted is preset so
+                // the deferred ConfigureAndConnect returns at once — no COM
+                // events, no network attempt inside the check.
+                Call(w, "AddSession", "check-dead.host", "user", "pw", "", false, null, false);
+                Session d = null;
+                foreach (Session q in sessions10) if (q.Server == "check-dead.host") d = q;
+                Assert(d != null && d.DeadOverlay != null, "AddSession built the lost-connection overlay");
+                if (d == null || d.DeadOverlay == null) return;
+                Assert(surface10.Children.Contains(d.DeadOverlay) && d.DeadOverlay.Visibility == Visibility.Hidden,
+                    "the overlay sits in the session cell, hidden while alive");
+                Assert(d.DeadTimer != null, "the grace timer exists");
+                d.ConnectStarted = true;   // Session fields are public: plain assignment, no reflection
+                Pump(w.Dispatcher); w.UpdateLayout();
+
+                Call(w, "MarkDead", d, "error 2308: socket closed");
+                Assert(d.Dead, "MarkDead flags the session dead");
+                Assert(d.DeadReason.Text == "error 2308: socket closed", "the overlay carries the reason line");
+                Assert(d.TabLatencyText.Text == "down", "the tab tail reads down");
+                SolidColorBrush fg = d.TabLatencyText.Foreground as SolidColorBrush;
+                Assert(fg != null && fg.Color == ((SolidColorBrush)Theme.Warn).Color, "the dead tail is amber");
+                Assert(d.DeadTimer.Enabled, "MarkDead arms the grace timer");
+
+                Call(w, "OnDeadGraceElapsed", d);
+                Assert(d.Host.Visibility == Visibility.Hidden && d.DeadOverlay.Visibility == Visibility.Visible,
+                    "the elapsed grace swaps the host for the panel");
+
+                Call(w, "RecoverSession", d);
+                Assert(!d.Dead, "recovery clears the dead flag");
+                Assert(d.DeadOverlay.Visibility == Visibility.Hidden && d.Host.Visibility == Visibility.Visible,
+                    "recovery brings the host back and hides the panel");
+                Assert(d.TabLatencyText.ReadLocalValue(TextBlock.ForegroundProperty) == DependencyProperty.UnsetValue,
+                    "recovery drops the amber tint");
+                Assert(d.TabLatencyText.Visibility == Visibility.Collapsed || ValidTail(d.TabLatencyText.Text),
+                    "the tail returns to its latency form (or stays hidden)");
+
+                // switching away and back keeps the panel for a dead session
+                Call(w, "MarkDead", d, "error 777: died again");
+                Call(w, "OnDeadGraceElapsed", d);
+                Assert(d.DeadOverlay.Visibility == Visibility.Visible, "a second death re-arms the panel");
+                Call(w, "ShowSession", tabs[0]); w.UpdateLayout();
+                Assert(d.DeadOverlay.Visibility == Visibility.Hidden && d.Host.Visibility == Visibility.Hidden,
+                    "switching away hides both halves of a dead session");
+                Call(w, "ShowSession", d); w.UpdateLayout();
+                Assert(d.DeadOverlay.Visibility == Visibility.Visible && d.Host.Visibility == Visibility.Hidden,
+                    "returning to a dead tab shows the panel, not the host");
+
+                // PrepareReconnect: state only — no events re-registered, the
+                // connect guard re-armed, the live surface steps back in
+                int hooksBefore = d.Hooks.Count;
+                Call(w, "PrepareReconnect", d);
+                Assert(!d.Dead && d.ConnectStarted == false,
+                    "PrepareReconnect clears dead and re-arms the connect guard");
+                Assert(d.Hooks.Count == hooksBefore, "PrepareReconnect does not re-register COM events");
+                Assert(d.DeadOverlay.Visibility == Visibility.Hidden && d.Host.Visibility == Visibility.Visible,
+                    "PrepareReconnect steps the live surface back in");
+
+                // closing a dead session: no confirm dialog (live is false),
+                // panel and timer go with it
+                Call(w, "MarkDead", d, "error 7: closing while dead");
+                Call(w, "CloseSession", d);
+                Assert(!surface10.Children.Contains(d.Host) && !surface10.Children.Contains(d.DeadOverlay),
+                    "closing removes the host and the overlay");
+                Assert(!d.DeadTimer.Enabled, "closing stops the grace timer");
+                Assert(!sessions10.Contains(d), "the session list no longer holds the closed session");
+
+                // a stale grace tick after close must be a silent no-op
+                Call(w, "OnDeadGraceElapsed", d);
+                Assert(!surface10.Children.Contains(d.DeadOverlay), "a stale grace tick after close does nothing");
+            });
+
             try { Snapshot(w, root, System.IO.Path.Combine(dir, "header.png")); }
             catch (Exception ex) { Console.WriteLine("snapshot skipped: " + ex.Message); }
 
