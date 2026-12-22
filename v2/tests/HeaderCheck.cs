@@ -536,6 +536,68 @@ namespace RdpTabsV2
                 Assert(!surface10.Children.Contains(d.DeadOverlay), "a stale grace tick after close does nothing");
             });
 
+            Section("11 connecting panel", delegate
+            {
+                List<Session> sessions11 = (List<Session>)Field(w, "_sessions");
+                Panel surface11 = (Panel)Field(w, "_surface");
+                Call(w, "AddSession", "check-connect.host", "user", "pw", "", false, null, false);
+                Session c = null;
+                foreach (Session q in sessions11) if (q.Server == "check-connect.host") c = q;
+                Assert(c != null && c.ConnectingStack != null, "AddSession built the connecting block");
+                if (c == null || c.ConnectingStack == null) return;
+                Assert(c.ConnectingStack.Parent == c.DeadOverlay && c.DeadStack.Parent == c.DeadOverlay,
+                    "both stacks live in the one overlay");
+                Assert(!c.Connecting && c.Host.Visibility == Visibility.Visible,
+                    "the skipped attempt leaves the live surface up");
+                Assert(c.ConnectingStack.Visibility == Visibility.Hidden && c.DeadStack.Visibility == Visibility.Hidden,
+                    "both stacks start hidden");
+                c.ConnectStarted = true;
+                Pump(w.Dispatcher); w.UpdateLayout();
+
+                Call(w, "EnterConnecting", c);
+                Assert(c.Connecting, "EnterConnecting flags the attempt");
+                Assert(c.Host.Visibility == Visibility.Hidden && c.DeadOverlay.Visibility == Visibility.Visible,
+                    "the connecting panel replaces the host");
+                Assert(c.ConnectingStack.Visibility == Visibility.Visible && c.DeadStack.Visibility == Visibility.Hidden,
+                    "the connecting stack is the one on duty");
+                Assert(c.ConnectingStage.Text == "Connecting to check-connect.host …", "the stage line names the server");
+                string t = c.TabLatencyText.Text;
+                Assert(t == "..." || t == ".." || t == ".", "the tail shows the connecting dots (actual \"" + t + "\")");
+
+                Call(w, "MarkAuthenticating", c);
+                Assert(c.ConnectingStage.Text == "Authenticating …", "the stage line advances to authenticating");
+                Assert(c.LogonBailTimer.Enabled, "the logon bail timer is armed");
+
+                Call(w, "ShowSession", tabs[0]); w.UpdateLayout();
+                Assert(c.Host.Visibility == Visibility.Hidden && c.DeadOverlay.Visibility == Visibility.Hidden,
+                    "switching away hides both halves of a connecting session");
+                Call(w, "ShowSession", c); w.UpdateLayout();
+                Assert(c.DeadOverlay.Visibility == Visibility.Visible && c.Host.Visibility == Visibility.Hidden,
+                    "returning to a connecting tab restores the panel");
+
+                Call(w, "ResolveConnecting", c);
+                Assert(!c.Connecting && !c.LogonBailTimer.Enabled, "ResolveConnecting clears the attempt and the bail timer");
+                Assert(c.Host.Visibility == Visibility.Visible && c.DeadOverlay.Visibility == Visibility.Hidden,
+                    "the live surface is back");
+
+                Call(w, "EnterConnecting", c);
+                Call(w, "CancelConnecting", c);
+                Assert(!c.Connecting && c.Dead, "cancel flags the session dead");
+                Assert(c.DeadReason.Text == "cancelled", "the dead panel carries the cancel reason");
+                Assert(c.DeadStack.Visibility == Visibility.Visible && c.ConnectingStack.Visibility == Visibility.Hidden,
+                    "the dead stack replaced the spinner at once (no grace)");
+                Assert(c.DeadOverlay.Visibility == Visibility.Visible && c.Host.Visibility == Visibility.Hidden,
+                    "the panel stays up after cancel");
+                Call(w, "RecoverSession", c);
+
+                Call(w, "EnterConnecting", c);
+                Call(w, "CloseSession", c);
+                Assert(!c.Connecting && !c.LogonBailTimer.Enabled, "closing resolves a connecting session (bail timer off)");
+                Assert(!surface11.Children.Contains(c.Host) && !surface11.Children.Contains(c.DeadOverlay),
+                    "closing removes the host and the overlay");
+                Assert(!sessions11.Contains(c), "the session list no longer holds it");
+            });
+
             try { Snapshot(w, root, System.IO.Path.Combine(dir, "header.png")); }
             catch (Exception ex) { Console.WriteLine("snapshot skipped: " + ex.Message); }
 
