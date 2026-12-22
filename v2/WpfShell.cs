@@ -1305,6 +1305,11 @@ namespace RdpTabsV2
         private static extern bool SetWindowPos(IntPtr hWnd, IntPtr hWndInsertAfter, int X, int Y, int cx, int cy, uint flags);
         private static readonly IntPtr HwndTopmostNative = new IntPtr(-1);
 
+        // forced repaint of the RDP control chain on session show (v2 0.6.28)
+        [System.Runtime.InteropServices.DllImport("user32.dll")]
+        private static extern bool RedrawWindow(IntPtr hWnd, IntPtr rect, IntPtr region, uint flags);
+        private const uint RdwInvalidate = 0x1, RdwErase = 0x4, RdwAllChildren = 0x80, RdwUpdateNow = 0x100, RdwFrame = 0x400;
+
         // source interface + DISPIDs, from the control's type library (same
         // values v1 uses)
         private static readonly Guid EventsIid = new Guid("336D5562-EFA8-482E-8CB3-C5C0FC7A7DB6");
@@ -2658,29 +2663,40 @@ namespace RdpTabsV2
             StyleTabs(s);
             RefreshBar();
             EnsureTabVisible(s);   // no-op unless the strip overflows
-            // v1 select semantic (v2 0.6.27): the OCX does not reliably
-            // repaint its framebuffer after a Hidden->Visible cycle until it
-            // gets focus. v1 called Focus() on every select and never showed
-            // the intermittent black-after-switch; without it the ax only
-            // gets focus when the user clicks into the session (log: a tab
-            // click left "kbFocus -> Button" and the surface stayed black at
-            // 2026-12-23 07:09 until a click inside fired ax GotFocus).
+            // v1 select semantic (v2 0.6.27/28): after a Hidden->Visible
+            // cycle the OCX surface is not invalidated by the WPF host and
+            // the control does not reliably repaint — the nudge forces a
+            // full-chain redraw and moves keyboard focus in (the log showed
+            // tab clicks leaving "kbFocus -> Button" while the surface
+            // stayed black until a click inside fired ax GotFocus)
             if (!s.Dead && !s.Connecting)
-                Dispatcher.BeginInvoke(new Action(delegate { NudgeFocus(s); }),
+                Dispatcher.BeginInvoke(new Action(delegate { NudgeRepaintFocus(s); }),
                     System.Windows.Threading.DispatcherPriority.Background);
         }
 
-        // the focus half of v1's select semantic: hand keyboard focus to the
-        // RDP control so it repaints (and the keyboard lands in the session)
-        // — deferred one pass, a control whose host just turned visible
-        // cannot take focus yet
-        private void NudgeFocus(Session s)
+        // the repaint/focus nudge on session show (v1 select semantic), two
+        // halves, evidence-driven:
+        // — redraw: the WinForms host in v1 generated WM_PAINT down the
+        //   control chain on Visible=true; the WPF WindowsFormsHost does
+        //   not. After a Hidden->Visible cycle nothing invalidates the OCX
+        //   surface, so it stays black. Focus alone was measured
+        //   insufficient on 2026-12-23 (GotFocus fired on every switch,
+        //   black remained) — RedrawWindow with UPDATENOW forces the
+        //   synchronous full-chain repaint instead.
+        // — focus: puts the keyboard in the session right after the switch.
+        private void NudgeRepaintFocus(Session s)
         {
             if (s == null || s.Ax == null) return;   // the headless check's fakes carry no control
             if (!_sessions.Contains(s) || s.Dead || s.Connecting) return;
             if (_homeActive || !IsShown(s)) return;
-            try { s.Ax.Focus(); Log.W(s.Name + " ax focus nudge"); }
-            catch (Exception ex) { Log.W(s.Name + " focus nudge failed: " + ex.Message); }
+            try
+            {
+                RedrawWindow(s.Ax.Handle, IntPtr.Zero, IntPtr.Zero,
+                    RdwInvalidate | RdwErase | RdwAllChildren | RdwFrame | RdwUpdateNow);
+                s.Ax.Focus();
+                Log.W(s.Name + " ax repaint nudge");
+            }
+            catch (Exception ex) { Log.W(s.Name + " repaint nudge failed: " + ex.Message); }
         }
 
         // the start page as a pseudo-tab: every session host hidden, home
