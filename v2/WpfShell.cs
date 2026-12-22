@@ -497,6 +497,12 @@ namespace RdpTabsV2
         public Grid DeadOverlay;       // the lost-connection panel shown in the cell instead of the host
         public TextBlock DeadReason;   // the reason line inside the overlay, patched in place
         public WinForms.Timer DeadTimer;   // 1.5s grace before the panel is allowed to show
+        public bool Connecting;        // a connect attempt is in flight (v2 0.6.26)
+        public StackPanel DeadStack;   // the dead content inside DeadOverlay
+        public StackPanel ConnectingStack;   // spinner + server + stage + Cancel
+        public TextBlock ConnectingStage;    // stage line, patched by the event hooks
+        public System.Windows.Media.RotateTransform SpinnerAngle;   // the rotating arc
+        public WinForms.Timer LogonBailTimer;   // 10s: logon stuck, the panel steps aside
     }
 
     // v2 theme: the v1 UiTheme language translated to WPF brushes — white
@@ -1339,6 +1345,11 @@ namespace RdpTabsV2
         private readonly Dictionary<string, HomeLatency> _homeLatency =
             new Dictionary<string, HomeLatency>(StringComparer.OrdinalIgnoreCase);
 
+        // 400ms dot-cycle for the tab tails of connecting sessions (v2 0.6.26):
+        // one app-level timer, runs only while some session is connecting
+        private WinForms.Timer _connectingTailTimer;
+        private int _tailDots;   // cycle phase
+
         // one saved entry's probe state: Ms -1 = not probed yet, -2 = no
         // answer, >= 0 = round-trip ms; Text is the row's tail element
         private sealed class HomeLatency
@@ -1529,6 +1540,24 @@ namespace RdpTabsV2
             _homeLatencyTimer = new WinForms.Timer { Interval = 10000 };
             _homeLatencyTimer.Tick += delegate { TickHomeLatency(true); };
             _homeLatencyTimer.Start();
+
+            // 400ms tail dots while a connect attempt is in flight (v2 0.6.26):
+            // patches the tail TextBlocks in place, no rebuilds; the timer
+            // parks itself when no session is connecting any more
+            _connectingTailTimer = new WinForms.Timer { Interval = 400 };
+            _connectingTailTimer.Tick += delegate
+            {
+                _tailDots = (_tailDots + 1) % 3;
+                string dots = new string('.', _tailDots + 1);
+                bool any = false;
+                foreach (Session s in _sessions)
+                {
+                    if (!s.Connecting) continue;
+                    any = true;
+                    if (s.TabLatencyText != null && s.TabLatencyText.Text != dots) s.TabLatencyText.Text = dots;
+                }
+                if (!any) _connectingTailTimer.Stop();
+            };
         }
 
         private static string Describe(object o)
@@ -1631,14 +1660,16 @@ namespace RdpTabsV2
         // nothing, a failed probe shows --). Patches the one latency TextBlock
         // in place: the old version rebuilt the whole content on every probe,
         // and hard-coded a grey that vanished on the blue selected tab
-        // (reported 2026-12-18). A dead session shows "down" in amber instead
-        // (v2 0.6.25); recovery drops the tint.
+        // (reported 2026-12-18). A dead session shows "down" in amber (v2
+        // 0.6.25); a connecting one shows dots that the 400ms timer cycles
+        // (v2 0.6.26); recovery drops the tint.
         private void UpdateTabText(Session s)
         {
             TextBlock tb = s.TabLatencyText;
             if (tb == null) return;
             string text;
             if (s.Dead) text = "down";
+            else if (s.Connecting) text = "...";
             else if (s.LatencyMs >= 0) text = (s.LatencyMs == 0 ? "<1" : s.LatencyMs.ToString()) + "ms";
             else if (s.LatencyMs == -2) text = "--";
             else text = null;
@@ -1750,12 +1781,72 @@ namespace RdpTabsV2
             };
             buttons.Children.Add(reconnect);
             buttons.Children.Add(close);
-            var stack = new StackPanel { VerticalAlignment = VerticalAlignment.Center };
-            stack.Children.Add(title);
-            stack.Children.Add(reason);
-            stack.Children.Add(buttons);
+            var dead = new StackPanel { VerticalAlignment = VerticalAlignment.Center, Visibility = Visibility.Hidden };
+            dead.Children.Add(title);
+            dead.Children.Add(reason);
+            dead.Children.Add(buttons);
+            s.DeadStack = dead;
+
+            // the connecting block (v2 0.6.26): a rotating open arc, the
+            // server, the stage line and a Cancel button
+            var arc = new System.Windows.Shapes.Path();
+            arc.Stroke = Theme.Accent;
+            arc.StrokeThickness = 3;
+            arc.StrokeStartLineCap = PenLineCap.Round;
+            arc.StrokeEndLineCap = PenLineCap.Round;
+            arc.Width = 36;
+            arc.Height = 36;
+            arc.HorizontalAlignment = HorizontalAlignment.Center;
+            var fig = new PathFigure(new Point(18, 3),
+                new PathSegmentCollection { new ArcSegment(new Point(18, 33), new Size(15, 15), 0, false, SweepDirection.Clockwise, true) },
+                false);
+            arc.Data = new PathGeometry(new PathFigureCollection { fig });
+            var spin = new RotateTransform(0);
+            spin.CenterX = 18;
+            spin.CenterY = 18;
+            arc.RenderTransform = spin;
+            s.SpinnerAngle = spin;
+            var server = new TextBlock
+            {
+                Text = s.Server,
+                FontSize = 14,
+                FontWeight = FontWeights.SemiBold,
+                Foreground = Theme.Ink,
+                HorizontalAlignment = HorizontalAlignment.Center,
+                Margin = new Thickness(0, 14, 0, 0)
+            };
+            var stage = new TextBlock
+            {
+                Text = "",
+                FontSize = 12,
+                Foreground = Theme.InkDim,
+                HorizontalAlignment = HorizontalAlignment.Center,
+                Margin = new Thickness(0, 6, 0, 0)
+            };
+            s.ConnectingStage = stage;
+            var cancel = new Button
+            {
+                Content = "Cancel",
+                Padding = new Thickness(18, 5, 18, 5),
+                Margin = new Thickness(0, 16, 0, 0),
+                HorizontalAlignment = HorizontalAlignment.Center,
+                Cursor = Cursors.Hand
+            };
+            cancel.Click += delegate { CancelConnecting(s); };
+            var connecting = new StackPanel
+            {
+                VerticalAlignment = VerticalAlignment.Center,
+                Visibility = Visibility.Hidden
+            };
+            connecting.Children.Add(arc);
+            connecting.Children.Add(server);
+            connecting.Children.Add(stage);
+            connecting.Children.Add(cancel);
+            s.ConnectingStack = connecting;
+
             var g = new Grid { Background = Theme.Surface, Visibility = Visibility.Hidden };
-            g.Children.Add(stack);
+            g.Children.Add(dead);
+            g.Children.Add(connecting);
             return g;
         }
 
@@ -1765,10 +1856,20 @@ namespace RdpTabsV2
         // the window recovers silently (RecoverSession stops the timer).
         private void MarkDead(Session s, string reason)
         {
+            bool wasConnecting = s.Connecting;
+            ExitConnecting(s);   // a failed attempt resolves its spinner in the same breath
             s.Dead = true;
             if (s.DeadReason != null) s.DeadReason.Text = reason;
+            if (s.DeadStack != null && s.DeadStack.Visibility != Visibility.Visible) s.DeadStack.Visibility = Visibility.Visible;
+            if (s.ConnectingStack != null && s.ConnectingStack.Visibility != Visibility.Hidden) s.ConnectingStack.Visibility = Visibility.Hidden;
             UpdateTabText(s);
-            if (s.DeadTimer != null) { s.DeadTimer.Stop(); s.DeadTimer.Start(); }
+            if (wasConnecting && !_homeActive && IsShown(s))
+            {
+                // a failed attempt: the result replaces the spinner at once —
+                // no grace wait on a click the user just made
+                ShowDeadSurface(s);
+            }
+            else if (s.DeadTimer != null) { s.DeadTimer.Stop(); s.DeadTimer.Start(); }
             RefreshBar();
         }
 
@@ -1803,8 +1904,75 @@ namespace RdpTabsV2
             s.Dead = false;
             if (s.DeadTimer != null) s.DeadTimer.Stop();
             UpdateTabText(s);
-            if (!_homeActive && IsShown(s)) ShowLiveSurface(s);
+            if (!s.Connecting && !_homeActive && IsShown(s)) ShowLiveSurface(s);
             RefreshBar();
+        }
+
+        // the connecting half of the overlay (v2 0.6.26): armed by the
+        // credential gate in ConfigureAndConnect. A session without a
+        // password never enters here — it may need the control's own logon
+        // prompt, and the panel must not hide that prompt.
+        private void EnterConnecting(Session s)
+        {
+            s.Connecting = true;
+            if (s.ConnectingStage != null) s.ConnectingStage.Text = "Connecting to " + s.Server + " …";
+            if (s.DeadStack != null && s.DeadStack.Visibility != Visibility.Hidden) s.DeadStack.Visibility = Visibility.Hidden;
+            if (s.ConnectingStack != null && s.ConnectingStack.Visibility != Visibility.Visible) s.ConnectingStack.Visibility = Visibility.Visible;
+            if (s.SpinnerAngle != null)
+            {
+                var spin = new System.Windows.Media.Animation.DoubleAnimation(0, 360, new Duration(TimeSpan.FromMilliseconds(900)));
+                spin.RepeatBehavior = System.Windows.Media.Animation.RepeatBehavior.Forever;
+                s.SpinnerAngle.BeginAnimation(RotateTransform.AngleProperty, spin);
+            }
+            if (!_homeActive && IsShown(s))
+            {
+                if (s.Host.Visibility != Visibility.Hidden) s.Host.Visibility = Visibility.Hidden;
+                if (s.DeadOverlay != null && s.DeadOverlay.Visibility != Visibility.Visible) s.DeadOverlay.Visibility = Visibility.Visible;
+            }
+            UpdateTabText(s);
+            if (_connectingTailTimer != null && !_connectingTailTimer.Enabled) _connectingTailTimer.Start();
+        }
+
+        // OnConnected: the transport is up, logon continues — the panel stays
+        // up with the next stage line. The 10s bail timer is the insurance
+        // against a logon that never completes: the panel then steps aside and
+        // the session's own surface takes over (that is not a failure).
+        private void MarkAuthenticating(Session s)
+        {
+            if (!s.Connecting) return;
+            if (s.ConnectingStage != null) s.ConnectingStage.Text = "Authenticating …";
+            if (s.LogonBailTimer != null) { s.LogonBailTimer.Stop(); s.LogonBailTimer.Start(); }
+        }
+
+        // resolve to the live surface: OnLoginComplete (logon done, the
+        // desktop is about to paint) and the bail timer both land here
+        private void ResolveConnecting(Session s)
+        {
+            if (!s.Connecting) return;
+            ExitConnecting(s);
+            if (!_homeActive && IsShown(s)) ShowLiveSurface(s);
+        }
+
+        // the connecting state stops (flag + animation + timers); surface
+        // swaps stay with the callers
+        private void ExitConnecting(Session s)
+        {
+            if (!s.Connecting) return;
+            s.Connecting = false;
+            if (s.LogonBailTimer != null) s.LogonBailTimer.Stop();
+            if (s.SpinnerAngle != null) s.SpinnerAngle.BeginAnimation(RotateTransform.AngleProperty, null);
+            UpdateTabText(s);
+            bool any = false;
+            foreach (Session o in _sessions) if (o.Connecting) any = true;
+            if (!any && _connectingTailTimer != null) _connectingTailTimer.Stop();
+        }
+
+        // the panel's Cancel button: stop the attempt, land on the dead panel
+        // at once — no grace wait on a result the user just asked for
+        private void CancelConnecting(Session s)
+        {
+            try { ((dynamic)s.Ax.RawOcx).Disconnect(); } catch { }
+            MarkDead(s, "cancelled");
         }
 
         // the overlay's Reconnect button, state half (headless-check seam:
@@ -1956,6 +2124,7 @@ namespace RdpTabsV2
             s.Hooks.Clear();
             try { ((dynamic)s.Ax.RawOcx).Disconnect(); } catch { }
             if (s.DeadTimer != null) s.DeadTimer.Stop();   // a stale grace tick must not fire into a closed session
+            ExitConnecting(s);   // stops the bail timer and the spinner if an attempt was in flight
             _surface.Children.Remove(s.Host);
             if (s.DeadOverlay != null) _surface.Children.Remove(s.DeadOverlay);
             _sessions.Remove(s);
@@ -2277,6 +2446,8 @@ namespace RdpTabsV2
             _surface.Children.Add(s.DeadOverlay);
             s.DeadTimer = new WinForms.Timer { Interval = 1500 };
             s.DeadTimer.Tick += delegate { s.DeadTimer.Stop(); OnDeadGraceElapsed(s); };
+            s.LogonBailTimer = new WinForms.Timer { Interval = 10000 };
+            s.LogonBailTimer.Tick += delegate { s.LogonBailTimer.Stop(); ResolveConnecting(s); };   // logon stuck: the panel steps aside
 
             AddTab(s);
 
@@ -2470,13 +2641,13 @@ namespace RdpTabsV2
             // pass (bar flicker on tab switch, measured 2026-12-18)
             foreach (Session o in _sessions)
             {
-                // a dead session shows the lost-connection panel instead of
-                // its host — WPF can only paint where the host is hidden
+                // a dead or connecting session shows the overlay panel instead
+                // of its host — WPF can only paint where the host is hidden
                 // (airspace), so the pair swaps as one unit
-                Visibility want = o == s && !o.Dead ? Visibility.Visible : Visibility.Hidden;
+                Visibility want = o == s && !o.Dead && !o.Connecting ? Visibility.Visible : Visibility.Hidden;
                 if (o.Host.Visibility != want) o.Host.Visibility = want;
                 if (o.DeadOverlay == null) continue;
-                Visibility wantOver = o == s && o.Dead ? Visibility.Visible : Visibility.Hidden;
+                Visibility wantOver = o == s && (o.Dead || o.Connecting) ? Visibility.Visible : Visibility.Hidden;
                 if (o.DeadOverlay.Visibility != wantOver) o.DeadOverlay.Visibility = wantOver;
             }
             if (_homeActive)
@@ -2603,6 +2774,10 @@ namespace RdpTabsV2
                     SafeGet(delegate { return (int)ocx.ColorDepth; }),
                     SafeGet(delegate { return (int)ocx.AdvancedSettings2.RDPPort; })));
 
+                // the connecting panel only covers attempts that carry a
+                // password (v2 0.6.26): a session without one may need the
+                // control's own logon prompt, and the panel must never hide it
+                if (s.Password.Length > 0) EnterConnecting(s);
                 ocx.Connect();
                 Log.W(s.Name + " Connect() returned; Connected=" + SafeConnected(ocx));
             }
@@ -2627,6 +2802,7 @@ namespace RdpTabsV2
             Hook(s, DispidOnConnected, new Action(delegate
             {
                 plain("OnConnected");
+                if (s.Connecting) MarkAuthenticating(s);
                 RecoverSession(s);
             }));
             Hook(s, DispidOnLoginComplete, new Action(delegate
@@ -2640,6 +2816,7 @@ namespace RdpTabsV2
                     s.SavePassword && !s.ClearDpapiOnLogin ? s.Password : null,
                     s.Config.Serialize());
                 ScheduleRemoteSizeUpdate(s, 1000);
+                ResolveConnecting(s);   // logon done: the desktop is about to paint, the panel stands down
             }));
             Hook(s, DispidOnDisconnected, new Action<int>(delegate(int reason)
             {
