@@ -2974,6 +2974,17 @@ namespace RdpTabsV2
             if (_homeActive && _sessions.Count > 0) ShowSession(_sessions[_sessions.Count - 1]);
         }
 
+        // the bar's ✕ (v2 0.6.29): close the session on screen; with none —
+        // an empty fullscreen after the last tab closed — leave fullscreen
+        // instead of doing nothing (reported 2026-12-23: zero sessions, the
+        // ✕ was a silent no-op because CloseSession(null) returns)
+        private void CloseActiveOrLeaveFullscreen()
+        {
+            Session t = VisibleSession();
+            if (t != null) { CloseSession(t); return; }
+            if (_fullscreen) ToggleFullscreen();
+        }
+
         private void ToggleFullscreen()
         {
             _fullscreen = !_fullscreen;
@@ -3028,7 +3039,7 @@ namespace RdpTabsV2
                     if (t != null) CloseSession(t);
                 };
                 _bar.NewSessionRequested = delegate { OpenConnect(); };
-                _bar.CloseActiveRequested = delegate { CloseSession(VisibleSession()); };
+                _bar.CloseActiveRequested = CloseActiveOrLeaveFullscreen;
                 RefreshBar();
                 _bar.PlaceAt(scr.Bounds, m);
                 _bar.Show();
