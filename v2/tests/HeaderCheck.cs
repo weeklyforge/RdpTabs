@@ -145,6 +145,17 @@ namespace RdpTabsV2
             d.Invoke(DispatcherPriority.ApplicationIdle, new Action(delegate { }));
         }
 
+        // the log file appends across check runs; read only from an offset
+        static string ReadLogFrom(string path, long offset)
+        {
+            using (var fs = new System.IO.FileStream(path, System.IO.FileMode.Open, System.IO.FileAccess.Read, System.IO.FileShare.ReadWrite))
+            {
+                fs.Seek(offset, System.IO.SeekOrigin.Begin);
+                using (var r = new System.IO.StreamReader(fs))
+                    return r.ReadToEnd();
+            }
+        }
+
         static Session Fake(string server)
         {
             return new Session { Name = server, Server = server, Host = new System.Windows.Forms.Integration.WindowsFormsHost() };
@@ -596,6 +607,32 @@ namespace RdpTabsV2
                 Assert(!surface11.Children.Contains(c.Host) && !surface11.Children.Contains(c.DeadOverlay),
                     "closing removes the host and the overlay");
                 Assert(!sessions11.Contains(c), "the session list no longer holds it");
+            });
+
+            Section("12 focus nudge on session show", delegate
+            {
+                List<Session> sessions12 = (List<Session>)Field(w, "_sessions");
+                string logPath = System.IO.Path.Combine(dir, "v2.log");
+                // the log appends across check runs — count nudges from this
+                // run's start offset only
+                long mark = new System.IO.FileInfo(logPath).Length;
+                Call(w, "AddSession", "check-focus.host", "user", "pw", "", false, null, false);
+                Session f = null;
+                foreach (Session q in sessions12) if (q.Server == "check-focus.host") f = q;
+                Assert(f != null && f.Ax != null, "the focus-nudge session exists with a real control");
+                if (f == null || f.Ax == null) return;
+                f.ConnectStarted = true;   // no network inside the check
+                Pump(w.Dispatcher); w.UpdateLayout();
+                string log = ReadLogFrom(logPath, mark);
+                string needle = f.Name + " ax focus nudge";
+                int count = log.Split(new[] { needle }, StringSplitOptions.None).Length - 1;
+                Assert(count == 1, "AddSession alone nudged the new session (found " + count + ")");
+                Call(w, "ShowSession", f); w.UpdateLayout(); Pump(w.Dispatcher);
+                log = ReadLogFrom(logPath, mark);
+                count = log.Split(new[] { needle }, StringSplitOptions.None).Length - 1;
+                Assert(count >= 2, "ShowSession nudges the shown session's control (found " + count + ")");
+                Call(w, "ShowSession", tabs[0]); w.UpdateLayout(); Pump(w.Dispatcher);
+                Assert(true, "ShowSession on a control-less fake does not throw");
             });
 
             try { Snapshot(w, root, System.IO.Path.Combine(dir, "header.png")); }
