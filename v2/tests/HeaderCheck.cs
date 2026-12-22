@@ -116,6 +116,11 @@ namespace RdpTabsV2
             return r.Left >= -0.01 && r.Right <= scroll.ActualWidth + 0.01;
         }
 
+        static bool ValidTail(string text)
+        {
+            return text == "--" || (text != null && text.EndsWith("ms"));
+        }
+
         static bool IsAccent(Button tab)
         {
             SolidColorBrush br = tab.Background as SolidColorBrush;
@@ -164,6 +169,10 @@ namespace RdpTabsV2
         static int Run()
         {
             string dir = AppDomain.CurrentDomain.BaseDirectory;
+            // fixture for section 9: one saved entry (server, user, ticks), no
+            // password/config columns — the exact shape HistoryStore writes
+            System.IO.File.WriteAllText(System.IO.Path.Combine(dir, "history.txt"),
+                "check-latency.host\tuser\t" + DateTime.Now.Ticks);
             var app = new Application { ShutdownMode = ShutdownMode.OnExplicitShutdown };
             var w = new MainWindow { Left = -20000, Top = -20000, ShowInTaskbar = false, ShowActivated = false, Width = 600, Height = 300 };
             var tray = (System.Windows.Forms.NotifyIcon)Field(w, "_tray");
@@ -365,12 +374,100 @@ namespace RdpTabsV2
                 Assert(typeof(Log).GetField("Sink", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static) == null, "no log mirror hook left in Log");
             });
 
+            Section("9 start page latency tails", delegate
+            {
+                FrameworkElement start9 = (FrameworkElement)Field(w, "_startPage");
+                StackPanel rows = (StackPanel)Field(w, "_startRows");
+                System.Collections.IDictionary lat = (System.Collections.IDictionary)Field(w, "_homeLatency");
+                Assert(start9.Visibility == Visibility.Visible, "the start page is up (home selected)");
+                Assert(rows.Children.Count >= 1 && rows.Children[0] is Border,
+                    "the fixture entry rendered as a card row (rows " + rows.Children.Count + ")");
+                if (rows.Children.Count == 0 || !(rows.Children[0] is Border)) return;
+                object hl = lat.Contains("check-latency.host") ? lat["check-latency.host"] : null;
+                Assert(hl != null, "the fixture entry registered its probe state");
+                if (hl == null) return;
+                TextBlock tail = (TextBlock)hl.GetType().GetField("Text").GetValue(hl);
+                Assert(tail != null, "the row's tail TextBlock is registered");
+                if (tail == null) return;
+                // the ctor's catch-up round may already have probed (and the
+                // pumps above drained its callback), so at this point the tail
+                // is either still hidden (unprobed) or shows a valid value
+                Assert(tail.Visibility == Visibility.Collapsed || ValidTail(tail.Text),
+                    "the tail is hidden or a valid value (actual \"" + tail.Text + "\")");
+                // right column order: [latency][edit][delete][timestamp] — the
+                // tail leads and the timestamp closes, Edit/Delete sit between
+                Grid g = (Grid)((Border)rows.Children[0]).Child;
+                StackPanel rightCol = null;
+                foreach (UIElement c in g.Children)
+                {
+                    StackPanel sp = c as StackPanel;
+                    if (sp != null && sp.Orientation == Orientation.Horizontal) { rightCol = sp; break; }
+                }
+                Assert(rightCol != null, "the row has a horizontal right column");
+                if (rightCol == null) return;
+                int iLat = rightCol.Children.IndexOf(tail);
+                TextBlock stamp = null;
+                foreach (UIElement c in rightCol.Children)
+                {
+                    TextBlock t = c as TextBlock;
+                    if (t != null && t != tail && ((t.Text ?? "").Length == 16)) stamp = t;   // "yyyy-MM-dd HH:mm"
+                }
+                Assert(stamp != null, "the timestamp TextBlock is present");
+                int iStamp = stamp == null ? -1 : rightCol.Children.IndexOf(stamp);
+                Assert(iLat >= 0 && iStamp > iLat, "the tail sits left of the timestamp (lat " + iLat + ", stamp " + iStamp + ")");
+                Assert(tail.Margin.Right == 12, "12 DIP between the tail and the timestamp column");
+                // unknown (-1) -> Nms; failed (-2) -> "--"; both patch the same
+                // element in place (reference unchanged = no rebuild)
+                System.Reflection.FieldInfo msField = hl.GetType().GetField("Ms");
+                msField.SetValue(hl, 42);
+                Call(w, "ApplyHomeLatencyText", hl);
+                Assert(tail.Text == "42ms" && tail.Visibility == Visibility.Visible, "42ms renders after injecting the result");
+                msField.SetValue(hl, 0);
+                Call(w, "ApplyHomeLatencyText", hl);
+                Assert(tail.Text == "<1ms", "sub-millisecond reads <1ms");
+                msField.SetValue(hl, -2);
+                Call(w, "ApplyHomeLatencyText", hl);
+                Assert(tail.Text == "--" && tail.Visibility == Visibility.Visible, "a failed probe reads --");
+                msField.SetValue(hl, -1);
+                Call(w, "ApplyHomeLatencyText", hl);
+                Assert(tail.Visibility == Visibility.Collapsed, "back to unknown hides the tail again");
+                Assert(lat.Contains("check-latency.host") && (TextBlock)hl.GetType().GetField("Text").GetValue(hl) == tail,
+                    "the tail element was patched in place, never rebuilt (same reference)");
+                // a rebuilt row re-adopts the tail and shows the result it had
+                Call(w, "RefreshStartPage");
+                hl = lat["check-latency.host"];
+                TextBlock tail2 = (TextBlock)hl.GetType().GetField("Text").GetValue(hl);
+                Assert(tail2 != null && tail2 != tail, "RefreshStartPage re-registers a fresh tail element");
+                msField.SetValue(hl, 7);
+                Call(w, "ApplyHomeLatencyText", hl);
+                Assert(tail2.Text == "7ms", "the rebuilt row shows the carried-over result");
+                // the gating: with home inactive the 10s tick must be a no-op.
+                // The rebuild's catch-up round may still be in flight — wait
+                // it out before asserting, or its Busy flag reads as a poke
+                for (int i = 0; i < 100; i++)
+                {
+                    bool flying = false;
+                    foreach (object v in lat.Values) if ((bool)v.GetType().GetField("Busy").GetValue(v)) flying = true;
+                    if (!flying) break;
+                    w.Dispatcher.Invoke(DispatcherPriority.ApplicationIdle, new Action(delegate { }));
+                    System.Threading.Thread.Sleep(50);
+                }
+                SetField(w, "_homeActive", false);
+                Call(w, "TickHomeLatency", true);
+                bool poked = false;
+                foreach (object v in lat.Values) if ((bool)v.GetType().GetField("Busy").GetValue(v)) poked = true;
+                Assert(!poked, "TickHomeLatency is a no-op while a session tab is up");
+                SetField(w, "_homeActive", true);
+                Assert(lat.Count > 0, "probe states survived the gating check");
+            });
+
             try { Snapshot(w, root, System.IO.Path.Combine(dir, "header.png")); }
             catch (Exception ex) { Console.WriteLine("snapshot skipped: " + ex.Message); }
 
             tray.Dispose();
             Console.WriteLine(_failed == 0 ? "ALL PASS" : _failed + " FAILED");
             Environment.Exit(_failed == 0 ? 0 : 1);   // bypasses OnClosing: with sessions it hides to tray instead of exiting
+            System.IO.File.Delete(System.IO.Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "history.txt"));
             return 0;
         }
 
