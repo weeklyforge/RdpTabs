@@ -2658,6 +2658,29 @@ namespace RdpTabsV2
             StyleTabs(s);
             RefreshBar();
             EnsureTabVisible(s);   // no-op unless the strip overflows
+            // v1 select semantic (v2 0.6.27): the OCX does not reliably
+            // repaint its framebuffer after a Hidden->Visible cycle until it
+            // gets focus. v1 called Focus() on every select and never showed
+            // the intermittent black-after-switch; without it the ax only
+            // gets focus when the user clicks into the session (log: a tab
+            // click left "kbFocus -> Button" and the surface stayed black at
+            // 2026-12-23 07:09 until a click inside fired ax GotFocus).
+            if (!s.Dead && !s.Connecting)
+                Dispatcher.BeginInvoke(new Action(delegate { NudgeFocus(s); }),
+                    System.Windows.Threading.DispatcherPriority.Background);
+        }
+
+        // the focus half of v1's select semantic: hand keyboard focus to the
+        // RDP control so it repaints (and the keyboard lands in the session)
+        // — deferred one pass, a control whose host just turned visible
+        // cannot take focus yet
+        private void NudgeFocus(Session s)
+        {
+            if (s == null || s.Ax == null) return;   // the headless check's fakes carry no control
+            if (!_sessions.Contains(s) || s.Dead || s.Connecting) return;
+            if (_homeActive || !IsShown(s)) return;
+            try { s.Ax.Focus(); Log.W(s.Name + " ax focus nudge"); }
+            catch (Exception ex) { Log.W(s.Name + " focus nudge failed: " + ex.Message); }
         }
 
         // the start page as a pseudo-tab: every session host hidden, home
