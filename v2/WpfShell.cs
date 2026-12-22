@@ -493,6 +493,10 @@ namespace RdpTabsV2
         public int LatencyMs = -1;     // ICMP round-trip ms, -1 unknown, -2 probe failed
         public System.Net.IPAddress LatencyIp;    // server IP resolved once per session for the latency probe
         public bool LatencyBusy;       // a latency probe is in flight
+        public bool Dead;              // OnDisconnected fired and not yet recovered (v2 0.6.25)
+        public Grid DeadOverlay;       // the lost-connection panel shown in the cell instead of the host
+        public TextBlock DeadReason;   // the reason line inside the overlay, patched in place
+        public WinForms.Timer DeadTimer;   // 1.5s grace before the panel is allowed to show
     }
 
     // v2 theme: the v1 UiTheme language translated to WPF brushes — white
@@ -510,6 +514,7 @@ namespace RdpTabsV2
         public static readonly Brush TextBoxBorder = new SolidColorBrush(Color.FromRgb(0xd9, 0xd9, 0xd9));
         public static readonly Brush Accent = new SolidColorBrush(Color.FromRgb(0x0F, 0x6C, 0xBD));
         public static readonly Brush RowHover = new SolidColorBrush(Color.FromRgb(0xe9, 0xf1, 0xfa));
+        public static readonly Brush Warn = new SolidColorBrush(Color.FromRgb(0xB4, 0x5F, 0x06));   // dead-session tab tail
     }
 
     public sealed class BarChip
@@ -1607,10 +1612,18 @@ namespace RdpTabsV2
             return null;
         }
 
+        // the session whose surface is on screen: its host — or, while the
+        // session is dead, the lost-connection panel standing in for it
+        private bool IsShown(Session s)
+        {
+            if (s.Host.Visibility == Visibility.Visible) return true;
+            return s.DeadOverlay != null && s.DeadOverlay.Visibility == Visibility.Visible;
+        }
+
         private Session VisibleSession()
         {
             foreach (Session s in _sessions)
-                if (s.Host.Visibility == Visibility.Visible) return s;
+                if (IsShown(s)) return s;
             return null;
         }
 
@@ -1618,15 +1631,26 @@ namespace RdpTabsV2
         // nothing, a failed probe shows --). Patches the one latency TextBlock
         // in place: the old version rebuilt the whole content on every probe,
         // and hard-coded a grey that vanished on the blue selected tab
-        // (reported 2026-12-18).
+        // (reported 2026-12-18). A dead session shows "down" in amber instead
+        // (v2 0.6.25); recovery drops the tint.
         private void UpdateTabText(Session s)
         {
             TextBlock tb = s.TabLatencyText;
             if (tb == null) return;
             string text;
-            if (s.LatencyMs >= 0) text = (s.LatencyMs == 0 ? "<1" : s.LatencyMs.ToString()) + "ms";
+            if (s.Dead) text = "down";
+            else if (s.LatencyMs >= 0) text = (s.LatencyMs == 0 ? "<1" : s.LatencyMs.ToString()) + "ms";
             else if (s.LatencyMs == -2) text = "--";
             else text = null;
+            // dead: the tail takes a local amber brush; recovering must drop
+            // the local value — assigning null would hide the text (a local
+            // null is "no brush", not "inherit")
+            object localFg = tb.ReadLocalValue(TextBlock.ForegroundProperty);
+            if (s.Dead)
+            {
+                if (!ReferenceEquals(localFg, Theme.Warn)) tb.Foreground = Theme.Warn;
+            }
+            else if (localFg != DependencyProperty.UnsetValue) tb.ClearValue(TextBlock.ForegroundProperty);
             if (text == null)
             {
                 tb.Visibility = Visibility.Collapsed;
@@ -1671,6 +1695,155 @@ namespace RdpTabsV2
                 catch (System.ObjectDisposedException) { }
                 catch (InvalidOperationException) { }
             }, s);
+        }
+
+        // ---- lost-connection state (v2 0.6.25) ----
+
+        // the overlay panel: heading, reason line, Reconnect / Close tab.
+        // Built once per session (AddSession); its visibility is driven by
+        // the dead state alone, never by a rebuild.
+        private Grid BuildDeadOverlay(Session s)
+        {
+            var title = new TextBlock
+            {
+                Text = "Connection lost",
+                FontSize = 17,
+                FontWeight = FontWeights.SemiBold,
+                Foreground = Theme.Ink,
+                HorizontalAlignment = HorizontalAlignment.Center
+            };
+            var reason = new TextBlock
+            {
+                Text = "",
+                FontSize = 12,
+                Foreground = Theme.InkDim,
+                TextWrapping = TextWrapping.Wrap,
+                TextAlignment = TextAlignment.Center,
+                MaxWidth = 560,
+                HorizontalAlignment = HorizontalAlignment.Center,
+                Margin = new Thickness(0, 8, 0, 0)
+            };
+            s.DeadReason = reason;
+            var reconnect = new Button
+            {
+                Content = "Reconnect",
+                Padding = new Thickness(18, 5, 18, 5),
+                Background = Theme.Accent,
+                Foreground = Brushes.White,
+                BorderThickness = new Thickness(0),
+                Cursor = Cursors.Hand
+            };
+            reconnect.Click += delegate { ReconnectSession(s); };
+            var close = new Button
+            {
+                Content = "Close tab",
+                Padding = new Thickness(18, 5, 18, 5),
+                Margin = new Thickness(8, 0, 0, 0),
+                Cursor = Cursors.Hand
+            };
+            close.Click += delegate { CloseSession(s); };
+            var buttons = new StackPanel
+            {
+                Orientation = Orientation.Horizontal,
+                HorizontalAlignment = HorizontalAlignment.Center,
+                Margin = new Thickness(0, 16, 0, 0)
+            };
+            buttons.Children.Add(reconnect);
+            buttons.Children.Add(close);
+            var stack = new StackPanel { VerticalAlignment = VerticalAlignment.Center };
+            stack.Children.Add(title);
+            stack.Children.Add(reason);
+            stack.Children.Add(buttons);
+            var g = new Grid { Background = Theme.Surface, Visibility = Visibility.Hidden };
+            g.Children.Add(stack);
+            return g;
+        }
+
+        // OnDisconnected's UI half, kept out of the event handler so the
+        // headless check can drive the state machine without a live control.
+        // The 1.5s grace timer only arms the panel: an auto-reconnect inside
+        // the window recovers silently (RecoverSession stops the timer).
+        private void MarkDead(Session s, string reason)
+        {
+            s.Dead = true;
+            if (s.DeadReason != null) s.DeadReason.Text = reason;
+            UpdateTabText(s);
+            if (s.DeadTimer != null) { s.DeadTimer.Stop(); s.DeadTimer.Start(); }
+            RefreshBar();
+        }
+
+        // the grace window ran out while still dead: show the panel, but only
+        // if this session is the surface on screen — a background dead tab
+        // gets its panel when it is next opened (ShowSession)
+        private void OnDeadGraceElapsed(Session s)
+        {
+            if (!_sessions.Contains(s) || !s.Dead) return;   // closed meanwhile: a stale tick is a no-op
+            if (_homeActive || !IsShown(s)) return;
+            ShowDeadSurface(s);
+        }
+
+        private void ShowDeadSurface(Session s)
+        {
+            if (s.Host.Visibility != Visibility.Hidden) s.Host.Visibility = Visibility.Hidden;
+            if (s.DeadOverlay != null && s.DeadOverlay.Visibility != Visibility.Visible)
+                s.DeadOverlay.Visibility = Visibility.Visible;
+        }
+
+        private void ShowLiveSurface(Session s)
+        {
+            if (s.Host.Visibility != Visibility.Visible) s.Host.Visibility = Visibility.Visible;
+            if (s.DeadOverlay != null && s.DeadOverlay.Visibility != Visibility.Hidden)
+                s.DeadOverlay.Visibility = Visibility.Hidden;
+        }
+
+        // OnConnected / OnAutoReconnected: live again — the panel never shows,
+        // or goes away if the grace had already elapsed
+        private void RecoverSession(Session s)
+        {
+            s.Dead = false;
+            if (s.DeadTimer != null) s.DeadTimer.Stop();
+            UpdateTabText(s);
+            if (!_homeActive && IsShown(s)) ShowLiveSurface(s);
+            RefreshBar();
+        }
+
+        // the overlay's Reconnect button, state half (headless-check seam:
+        // no network here). Re-arms ConfigureAndConnect's guard; the dead
+        // surface steps back out at once so the control's own reconnect
+        // surface is what the user sees during the attempt.
+        private void PrepareReconnect(Session s)
+        {
+            s.Dead = false;
+            if (s.DeadTimer != null) s.DeadTimer.Stop();
+            if (!_homeActive && IsShown(s)) ShowLiveSurface(s);
+            UpdateTabText(s);
+            s.ConnectStarted = false;
+        }
+
+        // the overlay's Reconnect button. The credential chain mirrors
+        // OneClickConnect exactly: the session password, then the credman
+        // TERMSRV entry, else the prefilled dialog instead of a silent
+        // failure — a dead session must never lose its way back in.
+        private void ReconnectSession(Session s)
+        {
+            if (s == null || !_sessions.Contains(s)) return;
+            PrepareReconnect(s);
+            if (s.Password.Length == 0)
+            {
+                CredManStore.Credentials cc = CredManStore.Get(s.Server);
+                if (cc != null)
+                {
+                    if (s.UserName.Length == 0) s.UserName = cc.User;
+                    s.Password = cc.Password;
+                    s.ClearDpapiOnLogin = true;   // OneClickConnect semantic: credman-sourced stays credman-backed
+                }
+            }
+            if (s.Password.Length == 0)
+            {
+                OpenConnect(s.Server, s.UserName, null, s.Config);
+                return;
+            }
+            ConfigureAndConnect(s);
         }
 
         // start page tails (v2 0.6.24): while the start page is the visible
@@ -1782,7 +1955,9 @@ namespace RdpTabsV2
             }
             s.Hooks.Clear();
             try { ((dynamic)s.Ax.RawOcx).Disconnect(); } catch { }
+            if (s.DeadTimer != null) s.DeadTimer.Stop();   // a stale grace tick must not fire into a closed session
             _surface.Children.Remove(s.Host);
+            if (s.DeadOverlay != null) _surface.Children.Remove(s.DeadOverlay);
             _sessions.Remove(s);
             _tabStrip.Children.Remove(s.TabButton);
             if (_bar != null) _bar.RemovePill(s.Server);   // bar exists only in fullscreen
@@ -2005,7 +2180,7 @@ namespace RdpTabsV2
             {
                 bool live = false;
                 try { live = s.LoggedIn && (int)((dynamic)s.Ax.RawOcx).Connected == 1; } catch { }
-                bool active = s.Host.Visibility == Visibility.Visible;
+                bool active = IsShown(s);
                 _bar.EnsurePill(s.Server);
                 _bar.UpdatePill(s.Server, live, active, s.LatencyMs);
                 if (active) { activeName = s.Server; activeLat = s.LatencyMs; }
@@ -2093,6 +2268,15 @@ namespace RdpTabsV2
             host.SizeChanged += delegate { ScheduleRemoteSizeUpdate(s, 300); };
             _surface.Children.Add(host);
             _sessions.Add(s);
+
+            // lost-connection panel (v2 0.6.25): built once, hidden, placed
+            // above the host in the same grid cell. It can only render while
+            // the host is hidden — that is what sidesteps the airspace rule
+            // (a WPF element can never paint on top of WindowsFormsContent).
+            s.DeadOverlay = BuildDeadOverlay(s);
+            _surface.Children.Add(s.DeadOverlay);
+            s.DeadTimer = new WinForms.Timer { Interval = 1500 };
+            s.DeadTimer.Tick += delegate { s.DeadTimer.Stop(); OnDeadGraceElapsed(s); };
 
             AddTab(s);
 
@@ -2286,8 +2470,14 @@ namespace RdpTabsV2
             // pass (bar flicker on tab switch, measured 2026-12-18)
             foreach (Session o in _sessions)
             {
-                Visibility want = o == s ? Visibility.Visible : Visibility.Hidden;
+                // a dead session shows the lost-connection panel instead of
+                // its host — WPF can only paint where the host is hidden
+                // (airspace), so the pair swaps as one unit
+                Visibility want = o == s && !o.Dead ? Visibility.Visible : Visibility.Hidden;
                 if (o.Host.Visibility != want) o.Host.Visibility = want;
+                if (o.DeadOverlay == null) continue;
+                Visibility wantOver = o == s && o.Dead ? Visibility.Visible : Visibility.Hidden;
+                if (o.DeadOverlay.Visibility != wantOver) o.DeadOverlay.Visibility = wantOver;
             }
             if (_homeActive)
             {
@@ -2309,6 +2499,8 @@ namespace RdpTabsV2
             foreach (Session o in _sessions)
             {
                 if (o.Host.Visibility != Visibility.Hidden) o.Host.Visibility = Visibility.Hidden;
+                if (o.DeadOverlay != null && o.DeadOverlay.Visibility != Visibility.Hidden)
+                    o.DeadOverlay.Visibility = Visibility.Hidden;
             }
             StyleTabs(null);
             UpdatePageVisibility();
@@ -2356,19 +2548,20 @@ namespace RdpTabsV2
             try
             {
                 dynamic ocx = s.Ax.RawOcx;
-                HookEvents(s);
+                if (s.Hooks.Count == 0) HookEvents(s);   // a reconnect re-enters here; the COM events must not double-register
                 ocx.Server = s.Server;
                 if (s.UserName.Length > 0) ocx.UserName = s.UserName;
                 if (s.Domain.Length > 0) ocx.Domain = s.Domain;
 
                 // Log the raw defaults before we touch them (evidence trail).
-                Log.W(string.Format("defaults '{0}': KeyboardHookMode={1} EnableCredSspSupport={2} AuthenticationLevel={3} RedirectClipboard={4} RedirectPrinters={5}",
+                Log.W(string.Format("defaults '{0}': KeyboardHookMode={1} EnableCredSspSupport={2} AuthenticationLevel={3} RedirectClipboard={4} RedirectPrinters={5} MaxReconnectAttempts={6}",
                     s.Server,
                     SafeGet(delegate { return (object)ocx.SecuredSettings.KeyboardHookMode; }),
                     SafeGet(delegate { return (object)ocx.AdvancedSettings2.EnableCredSspSupport; }),
                     SafeGet(delegate { return (object)ocx.AdvancedSettings2.AuthenticationLevel; }),
                     SafeGet(delegate { return (object)ocx.AdvancedSettings2.RedirectClipboard; }),
-                    SafeGet(delegate { return (object)ocx.AdvancedSettings2.RedirectPrinters; })));
+                    SafeGet(delegate { return (object)ocx.AdvancedSettings2.RedirectPrinters; }),
+                    SafeGet(delegate { return (object)ocx.AdvancedSettings2.MaxReconnectAttempts; })));
 
                 // v1 negotiates the desktop at the window/fullscreen size; M2
                 // ports that negotiation — for M1 the visible control size is
@@ -2381,6 +2574,10 @@ namespace RdpTabsV2
                 // Without CredSspSupport an NLA-only server rejects the
                 // connection with reason 2825 (v1, measured 2026-12-11).
                 TrySet(delegate { ocx.AdvancedSettings2.EnableCredSspSupport = true; }, "EnableCredSspSupport");
+                // built-in auto-reconnect on dropped links (v2 0.6.25): 20 is
+                // mstsc's own value. Transient blips self-heal with no UI; a
+                // final death lands on the lost-connection panel.
+                TrySet(delegate { ocx.AdvancedSettings2.MaxReconnectAttempts = 20; }, "MaxReconnectAttempts=20");
                 // Server certificate policy (v1, decided 2026-12-17): accept
                 // silently — 0 = no server authentication, 2 = mstsc's warn
                 // prompt, rejected because the bare control does not persist
@@ -2427,7 +2624,11 @@ namespace RdpTabsV2
                 s.LastError = evt + " " + c;
             };
             Hook(s, DispidOnConnecting, new Action(delegate { plain("OnConnecting"); }));
-            Hook(s, DispidOnConnected, new Action(delegate { plain("OnConnected"); }));
+            Hook(s, DispidOnConnected, new Action(delegate
+            {
+                plain("OnConnected");
+                RecoverSession(s);
+            }));
             Hook(s, DispidOnLoginComplete, new Action(delegate
             {
                 plain("OnLoginComplete");
@@ -2449,13 +2650,18 @@ namespace RdpTabsV2
                 Log.W(s.Name + " event OnDisconnected reason=" + reason + " extended=" + ext + " desc='" + desc + "'");
                 s.LastError = "error " + reason + ": " + desc;
                 s.LoggedIn = false;
+                MarkDead(s, s.LastError);
             }));
             Hook(s, DispidOnFatalError, new Action<int>(delegate(int c) { code("OnFatalError", c); }));
             Hook(s, DispidOnWarning, new Action<int>(delegate(int c) { code("OnWarning", c); }));
             Hook(s, DispidOnLogonError, new Action<int>(delegate(int c) { code("OnLogonError", c); }));
             Hook(s, DispidOnAuthWarningDisplayed, new Action(delegate { plain("OnAuthenticationWarningDisplayed"); }));
             Hook(s, DispidOnAuthWarningDismissed, new Action(delegate { plain("OnAuthenticationWarningDismissed"); }));
-            Hook(s, DispidOnAutoReconnected, new Action(delegate { plain("OnAutoReconnected"); }));
+            Hook(s, DispidOnAutoReconnected, new Action(delegate
+            {
+                plain("OnAutoReconnected");
+                RecoverSession(s);
+            }));
             Log.W(s.Name + " events hooked: " + s.Hooks.Count);
         }
 
@@ -2593,7 +2799,7 @@ namespace RdpTabsV2
                 {
                     Session t = FindOpenSessionByServer(srv);
                     if (t == null) return;
-                    if (t.Host.Visibility == Visibility.Visible) return;   // already on screen: nothing to do
+                    if (IsShown(t)) return;   // already on screen: nothing to do
                     ShowSession(t);
                     Activate();
                     // Activate() raises the fullscreen window over the bar —
