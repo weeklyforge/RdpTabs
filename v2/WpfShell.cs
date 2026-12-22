@@ -1202,6 +1202,18 @@ namespace RdpTabsV2
                 _cbPrn.IsChecked = presetConfig.RedirectPrinters;
             }
 
+            // preset identity from the caller (Edit path): the Recent combo
+            // shows the entry (SelectedIndex set before the handler is wired,
+            // no fire — FillRecent never runs), but the fields were left
+            // empty: the Server box came up blank and Connect silently did
+            // nothing (measured 2026-12-22)
+            if (presetServer != null && presetServer.Length > 0)
+            {
+                _server.Text = presetServer;
+                if (presetUser != null) _user.Text = presetUser;
+                if (presetPassword != null) _pass.Password = presetPassword;
+            }
+
             // Credential Manager prefill (v1 ctor semantic): nothing preset and
             // a generic TERMSRV credential exists for the server
             if (presetPassword == null && presetServer != null && presetServer.Length > 0 && _pass.Password.Length == 0)
@@ -1776,8 +1788,16 @@ namespace RdpTabsV2
                     Margin = new Thickness(0, 0, 12, 0),
                     Visibility = Visibility.Collapsed
                 };
-                editLabel.MouseLeftButtonDown += delegate
-                { OpenConnect(e.Server, e.User, HistoryStore.Decrypt(e.ProtectedPassword), SessionConfig.Parse(e.Config)); };
+                editLabel.MouseLeftButtonDown += delegate(object s2, MouseButtonEventArgs e2)
+                {
+                    // the card itself connects on this same press (row handler
+                    // OneClickConnect): ShowDialog() pumps inside this handler,
+                    // and the bubble RESUMES when the dialog closes — Edit +
+                    // Cancel connected (measured 2026-12-22, log 09:05:17
+                    // mousedown -> 09:05:23 session created). Stop the route.
+                    e2.Handled = true;
+                    OpenConnect(e.Server, e.User, HistoryStore.Decrypt(e.ProtectedPassword), SessionConfig.Parse(e.Config));
+                };
                 var deleteLabel = new TextBlock
                 {
                     Text = "Delete",
@@ -1786,8 +1806,11 @@ namespace RdpTabsV2
                     VerticalAlignment = VerticalAlignment.Center,
                     Visibility = Visibility.Collapsed
                 };
-                deleteLabel.MouseLeftButtonDown += delegate
+                deleteLabel.MouseLeftButtonDown += delegate(object s2, MouseButtonEventArgs e2)
                 {
+                    // same modal-pump bubble resume as Edit: without the stop,
+                    // Delete + No would still one-click-connect the entry
+                    e2.Handled = true;
                     if (MessageBox.Show(this, "Delete the history entry for \"" + e.Server + "\"? (saved password included)",
                         "Confirm delete", MessageBoxButton.YesNo, MessageBoxImage.Question) == MessageBoxResult.Yes)
                     {
