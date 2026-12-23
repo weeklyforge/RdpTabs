@@ -601,6 +601,20 @@ namespace RdpTabsV2
                     "the panel stays up after cancel");
                 Call(w, "RecoverSession", c);
 
+                // 0.6.30: a synchronous connect failure (COM E_FAIL from a
+                // wedged control) lands on the dead panel — was: the spinner
+                // spun forever, nothing resolved that state
+                Call(w, "EnterConnecting", c);
+                Call(w, "FailConnect", c, "test E_FAIL from a COM component");
+                Assert(!c.Connecting, "a failed connect resolves the connecting state");
+                Assert(c.Dead && c.DeadReason.Text == "connect failed: test E_FAIL from a COM component",
+                    "the dead panel carries the failure reason");
+                Assert(c.DeadStack.Visibility == Visibility.Visible && c.ConnectingStack.Visibility == Visibility.Hidden,
+                    "the dead stack replaced the spinner at once (no grace)");
+                Assert(c.DeadOverlay.Visibility == Visibility.Visible && c.Host.Visibility == Visibility.Hidden,
+                    "the failed attempt lands on the dead panel");
+                Call(w, "RecoverSession", c);
+
                 Call(w, "EnterConnecting", c);
                 Call(w, "CloseSession", c);
                 Assert(!c.Connecting && !c.LogonBailTimer.Enabled, "closing resolves a connecting session (bail timer off)");
