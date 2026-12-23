@@ -2158,6 +2158,37 @@ namespace RdpTabsV2
             RefreshBar();
         }
 
+        // v2 0.6.31: real-exit teardown. A reason=1-dead control has
+        // destroyed its own window (measured 2026-12-23: Connect and even
+        // Disconnect both E_FAIL on it), and when WPF then tears down the
+        // HwndSource, the host disposal path can request a handle rebuild on
+        // that control — the uncaught NotSupportedException popped the
+        // WinForms crash dialog at close. Retire every control ourselves
+        // while the window is still alive: stop the timers, drop the COM
+        // hooks, disconnect, dispose the AxHost — nothing left for the
+        // teardown to fight over. Every step is a catch-all: a wedged
+        // control may refuse any of this.
+        private void TeardownSessions()
+        {
+            foreach (Session s in new List<Session>(_sessions))
+            {
+                try { if (s.DeadTimer != null) s.DeadTimer.Stop(); } catch { }
+                try { if (s.LogonBailTimer != null) s.LogonBailTimer.Stop(); } catch { }
+                try { if (s.ResizeTimer != null) s.ResizeTimer.Stop(); } catch { }
+                try
+                {
+                    foreach (KeyValuePair<int, Delegate> h in s.Hooks)
+                        System.Runtime.InteropServices.ComEventsHelper.Remove(s.Ax.RawOcx, EventsIid, h.Key, h.Value);
+                    s.Hooks.Clear();
+                }
+                catch { }
+                try { ((dynamic)s.Ax.RawOcx).Disconnect(); } catch { }
+                try { s.Ax.Dispose(); } catch { }
+                try { s.Host.Child = null; } catch { }
+                Log.W(s.Name + " teardown");
+            }
+        }
+
         // start page rows: one card per history entry — avatar chip with a
         // hue derived from the server name (v1 language), name/user, time,
         // hover reveals Edit/Delete
@@ -2392,6 +2423,7 @@ namespace RdpTabsV2
         {
             if (_forceExit)
             {
+                TeardownSessions();
                 if (_tray != null) { _tray.Visible = false; _tray.Dispose(); _tray = null; }
                 base.OnClosing(e);
                 return;
@@ -2408,6 +2440,7 @@ namespace RdpTabsV2
                 if (r == MessageBoxResult.Cancel) { e.Cancel = true; return; }
                 if (r == MessageBoxResult.No) { e.Cancel = true; Hide(); return; }
                 foreach (Session s in _sessions) { try { ((dynamic)s.Ax.RawOcx).Disconnect(); } catch { } }
+                TeardownSessions();
                 if (_tray != null) { _tray.Visible = false; _tray.Dispose(); _tray = null; }
                 base.OnClosing(e);
                 return;
@@ -3111,6 +3144,17 @@ namespace RdpTabsV2
             {
                 Log.W("dispatcher unhandled: " + e2.Exception);
                 e2.Handled = true;
+            };
+            // v2 0.6.31: the same net for the WinForms side. An exception
+            // inside a hosted control's callback (AxRdpClient teardown at
+            // close, measured 2026-12-23: a reason=1-dead control destroyed
+            // its own window, so the host disposal path's handle request
+            // threw NotSupportedException) bypasses the dispatcher handler
+            // and pops the WinForms crash dialog instead. Log it, keep
+            // running — never show the dialog.
+            WinForms.Application.ThreadException += delegate(object s2, System.Threading.ThreadExceptionEventArgs e2)
+            {
+                Log.W("winforms thread exception: " + e2.Exception);
             };
             var w = new MainWindow();
             app.Run(w);
