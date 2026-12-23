@@ -680,6 +680,28 @@ namespace RdpTabsV2
                 Call(w, "UpdateShellState");
             });
 
+            Section("14 shutdown teardown", delegate
+            {
+                List<Session> sessions14 = (List<Session>)Field(w, "_sessions");
+                Call(w, "AddSession", "check-teardown.host", "user", "pw", "", false, null, false);
+                Session t = null;
+                foreach (Session q in sessions14) if (q.Server == "check-teardown.host") t = q;
+                Assert(t != null && t.Ax != null, "the teardown session exists with a real control");
+                if (t == null || t.Ax == null) return;
+                t.ConnectStarted = true;
+                Pump(w.Dispatcher); w.UpdateLayout();
+                Call(w, "HookEvents", t);   // hooks register at connect time (ConfigureAndConnect), not at AddSession
+                Assert(t.Hooks.Count > 0, "the fresh session carries its COM hooks");
+                Call(w, "TeardownSessions");
+                Assert(!t.DeadTimer.Enabled && !t.LogonBailTimer.Enabled && !t.ResizeTimer.Enabled,
+                    "teardown stops every session timer");
+                Assert(t.Hooks.Count == 0, "teardown drops the COM hooks");
+                Assert(t.Ax.IsDisposed, "teardown disposes the control itself");
+                Assert(t.Host.Child == null, "the host releases the disposed control");
+                Call(w, "TeardownSessions");
+                Assert(true, "teardown is idempotent (second call does not throw)");
+            });
+
             try { Snapshot(w, root, System.IO.Path.Combine(dir, "header.png")); }
             catch (Exception ex) { Console.WriteLine("snapshot skipped: " + ex.Message); }
 
