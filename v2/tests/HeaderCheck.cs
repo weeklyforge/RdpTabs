@@ -702,6 +702,30 @@ namespace RdpTabsV2
                 Assert(true, "teardown is idempotent (second call does not throw)");
             });
 
+            Section("15 the latency probe covers every session", delegate
+            {
+                List<Session> sessions15 = (List<Session>)Field(w, "_sessions");
+                Call(w, "AddSession", "check-lat1.host", "user", "pw", "", false, null, false);
+                Call(w, "AddSession", "check-lat2.host", "user", "pw", "", false, null, false);
+                Session l1 = null, l2 = null;
+                foreach (Session q in sessions15)
+                {
+                    if (q.Server == "check-lat1.host") l1 = q;
+                    if (q.Server == "check-lat2.host") l2 = q;
+                }
+                Assert(l1 != null && l2 != null && l1.Ax != null && l2.Ax != null,
+                    "the two probe sessions exist with real controls");
+                if (l1 == null || l2 == null || l1.Ax == null || l2.Ax == null) return;
+                l1.ConnectStarted = true; l2.ConnectStarted = true;   // no network inside the check
+                l1.LatencyMs = 15; l2.LatencyMs = 23;   // frozen values from their last visible moment
+                Call(w, "ShowSession", l1); w.UpdateLayout(); Pump(w.Dispatcher);
+                // only l1 is on screen — the old visible-only tick reset just
+                // this one and left l2 frozen
+                Call(w, "TickLatency");
+                Assert(l1.LatencyMs == -1, "the visible session's frozen value is cleared");
+                Assert(l2.LatencyMs == -1, "the background session's frozen value is cleared too");
+            });
+
             try { Snapshot(w, root, System.IO.Path.Combine(dir, "header.png")); }
             catch (Exception ex) { Console.WriteLine("snapshot skipped: " + ex.Message); }
 
