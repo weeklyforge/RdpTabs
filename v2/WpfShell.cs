@@ -1534,7 +1534,8 @@ namespace RdpTabsV2
             trayMenu.Items.Add("Exit", null, delegate { _forceExit = true; Close(); });
             _tray.ContextMenuStrip = trayMenu;
 
-            // 3s ICMP latency probe for the visible session (v1 semantic)
+            // 3s ICMP latency probe for every session (v2 0.6.32; was the
+            // visible one only — v1 semantic — which froze background tabs)
             _latencyTimer = new WinForms.Timer { Interval = 3000 };
             _latencyTimer.Tick += delegate { TickLatency(); };
             _latencyTimer.Start();
@@ -1696,41 +1697,46 @@ namespace RdpTabsV2
             if (tb.Text != text) tb.Text = text;
         }
 
-        // 3s tick: probe the visible session's server on a worker thread and
-        // marshal the result back to the UI thread (v1 TickLatency semantic)
+        // 3s tick: probe every session's server on worker threads and marshal
+        // each result back to the UI thread (v2 0.6.32 — the v1 semantic
+        // probed the visible session only, which froze every background tab
+        // at its last visible value; N sessions now cost N short echoes per
+        // tick, still nothing next to the RDP streams themselves)
         private void TickLatency()
         {
-            Session s = VisibleSession();
-            if (s == null || s.Ax == null) return;
-            bool connected = false;
-            try { connected = s.LoggedIn && (int)((dynamic)s.Ax.RawOcx).Connected == 1; } catch { }
-            if (!connected)
+            foreach (Session s in _sessions)
             {
-                if (s.LatencyMs != -1) { s.LatencyMs = -1; RefreshBar(); UpdateTabText(s); }
-                return;
-            }
-            if (s.LatencyBusy || string.IsNullOrEmpty(s.Server)) return;
-            s.LatencyBusy = true;
-            System.Threading.ThreadPool.QueueUserWorkItem(delegate(object o)
-            {
-                var sess = (Session)o;
-                System.Net.IPAddress ip = sess.LatencyIp;
-                if (ip == null) ip = ResolveLatencyIp(sess.Server);
-                int ms = ip == null ? -2 : LatencyPing.Echo(ip);
-                try
+                if (s.Ax == null) continue;
+                bool connected = false;
+                try { connected = s.LoggedIn && (int)((dynamic)s.Ax.RawOcx).Connected == 1; } catch { }
+                if (!connected)
                 {
-                    Dispatcher.BeginInvoke(new Action(delegate
-                    {
-                        sess.LatencyBusy = false;
-                        sess.LatencyIp = ip;
-                        sess.LatencyMs = ms;
-                        RefreshBar();
-                        UpdateTabText(sess);
-                    }), System.Windows.Threading.DispatcherPriority.Background);
+                    if (s.LatencyMs != -1) { s.LatencyMs = -1; RefreshBar(); UpdateTabText(s); }
+                    continue;
                 }
-                catch (System.ObjectDisposedException) { }
-                catch (InvalidOperationException) { }
-            }, s);
+                if (s.LatencyBusy || string.IsNullOrEmpty(s.Server)) continue;
+                s.LatencyBusy = true;
+                System.Threading.ThreadPool.QueueUserWorkItem(delegate(object o)
+                {
+                    var sess = (Session)o;
+                    System.Net.IPAddress ip = sess.LatencyIp;
+                    if (ip == null) ip = ResolveLatencyIp(sess.Server);
+                    int ms = ip == null ? -2 : LatencyPing.Echo(ip);
+                    try
+                    {
+                        Dispatcher.BeginInvoke(new Action(delegate
+                        {
+                            sess.LatencyBusy = false;
+                            sess.LatencyIp = ip;
+                            sess.LatencyMs = ms;
+                            RefreshBar();
+                            UpdateTabText(sess);
+                        }), System.Windows.Threading.DispatcherPriority.Background);
+                    }
+                    catch (System.ObjectDisposedException) { }
+                    catch (InvalidOperationException) { }
+                }, s);
+            }
         }
 
         // ---- lost-connection state (v2 0.6.25) ----
