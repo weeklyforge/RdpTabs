@@ -2016,6 +2016,22 @@ namespace RdpTabsV2
                 OpenConnect(s.Server, s.UserName, null, s.Config);
                 return;
             }
+            // v2 0.6.30: a control wedged by an earlier drop (measured:
+            // reason=1 internal-error disconnect, then a synchronous COM
+            // E_FAIL from Connect() over an hour later) needs its state
+            // reset — Disconnect first; a clean control treats it as a
+            // no-op. This runs while the session is still idle-disconnected
+            // (no ConnectStarted, no Connecting), so any OnDisconnected
+            // noise the reset fires is swallowed by the idle-noise guard
+            // in the event handler.
+            try
+            {
+                dynamic ocx = s.Ax.RawOcx;
+                int pre = SafeConnected(ocx);
+                ocx.Disconnect();
+                Log.W(s.Name + " pre-connect Disconnect; Connected " + pre + " -> " + SafeConnected(ocx));
+            }
+            catch (Exception ex) { Log.W(s.Name + " pre-connect Disconnect failed: " + ex.Message); }
             ConfigureAndConnect(s);
         }
 
@@ -2822,9 +2838,22 @@ namespace RdpTabsV2
             }
             catch (Exception ex)
             {
-                Log.W(s.Name + " connect FAILED: " + ex.Message);
+                FailConnect(s, ex.Message);
                 MessageBox.Show(this, ex.Message, "connect failed");
             }
+        }
+
+        // v2 0.6.30: a synchronous Connect() failure (COM E_FAIL from a
+        // control wedged by an earlier drop, measured 2026-12-23) used to
+        // leave the connecting panel spinning forever — nothing else resolves
+        // that state, the bail timer arms only at OnConnected. MarkDead's
+        // wasConnecting path replaces the spinner with the dead panel in the
+        // same breath and carries the reason text.
+        private void FailConnect(Session s, string message)
+        {
+            Log.W(s.Name + " connect FAILED: " + message);
+            string reason = message.Length > 90 ? message.Substring(0, 90) : message;
+            MarkDead(s, "connect failed: " + reason);
         }
 
         // Connection-state events (verbatim port from v1's HookEvents; the
@@ -2864,6 +2893,16 @@ namespace RdpTabsV2
                 try { ext = (int)((dynamic)s.Ax.RawOcx).ExtendedDisconnectReason; } catch { }
                 try { desc = (string)((dynamic)s.Ax.RawOcx).GetErrorDescription(reason, ext); } catch { }
                 Log.W(s.Name + " event OnDisconnected reason=" + reason + " extended=" + ext + " desc='" + desc + "'");
+                // v2 0.6.30: with no attempt in flight and nothing dead, a
+                // disconnect is idle noise — e.g. the control's own teardown
+                // from the pre-connect Disconnect reset, arriving in the
+                // window between a death and its Reconnect click. Ignoring it
+                // keeps the panel state the user is looking at.
+                if (!s.Connecting && !s.Dead && !s.ConnectStarted)
+                {
+                    Log.W(s.Name + " idle disconnect noise, ignored");
+                    return;
+                }
                 s.LastError = "error " + reason + ": " + desc;
                 s.LoggedIn = false;
                 MarkDead(s, s.LastError);
