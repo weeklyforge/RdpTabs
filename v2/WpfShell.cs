@@ -1531,6 +1531,7 @@ namespace RdpTabsV2
             };
             var trayMenu = new WinForms.ContextMenuStrip();
             trayMenu.Items.Add("Open", null, delegate { ShowFromTray(); });
+            trayMenu.Items.Add("Check for updates", null, delegate { CheckForUpdates(false); });
             trayMenu.Items.Add("Exit", null, delegate { _forceExit = true; Close(); });
             _tray.ContextMenuStrip = trayMenu;
 
@@ -1564,6 +1565,21 @@ namespace RdpTabsV2
                 }
                 if (!any) _connectingTailTimer.Stop();
             };
+
+            // self-update (v2 0.6.33, v1 semantic): a downloaded-but-unapplied
+            // update still waits here; a silent check runs once per start,
+            // after the UI has settled
+            CleanupOldBinary();
+            Dispatcher.BeginInvoke(new Action(delegate { OfferPendingUpdate(); }),
+                System.Windows.Threading.DispatcherPriority.ApplicationIdle);
+            var updateTimer = new WinForms.Timer { Interval = 3000 };
+            updateTimer.Tick += delegate
+            {
+                updateTimer.Stop();
+                updateTimer.Dispose();
+                CheckForUpdates(true);
+            };
+            updateTimer.Start();
         }
 
         private static string Describe(object o)
@@ -1737,6 +1753,308 @@ namespace RdpTabsV2
                     catch (InvalidOperationException) { }
                 }, s);
             }
+        }
+
+        // ---- version + self-update against GitHub Releases (v2 0.6.33, the
+        // v1 semantic verbatim: redirect lookup, silent download, one-file
+        // swap) ----
+        // Release flow: push a tag v2.N.N -> CI builds v2/build.ps1 with that
+        // version and attaches v2/bin/RdpTabs.exe to the release (asset name
+        // matches v1's, so the download URL pattern is identical). The
+        // updater resolves the latest tag via the releases/latest REDIRECT
+        // (302 Location), not the REST API: unauthenticated API quota is
+        // 60/h per exit IP, which dies instantly on shared proxy exits.
+        // /releases/latest is the newest release across branches: after the
+        // first v2 release a v1 install comparing 1.x < 2.x offers this exe
+        // (the migration path); a hypothetical later v1 release compares
+        // lower and reads as "up to date" here — safe both ways.
+
+        private const string RepoSlug = "weeklyforge/RdpTabs";
+        private bool _downloading;
+
+        private static string AppVersion()
+        {
+            return System.Reflection.Assembly.GetExecutingAssembly().GetName().Version.ToString(3);
+        }
+
+        private static void CleanupOldBinary()
+        {
+            try
+            {
+                string old = WinForms.Application.ExecutablePath + ".old";
+                if (System.IO.File.Exists(old)) System.IO.File.Delete(old);
+            }
+            catch (Exception ex) { Log.W("cleanup .old failed: " + ex.Message); }
+        }
+
+        // silent=true: only surface a dialog when a newer version exists
+        private void CheckForUpdates(bool silent)
+        {
+            System.Threading.ThreadPool.QueueUserWorkItem(delegate
+            {
+                string latest = null;
+                string error = null;
+                try { latest = FetchLatestTag(); }
+                catch (Exception ex) { error = ex.Message; Log.W("update check failed: " + ex.Message); }
+
+                if (error != null)
+                {
+                    if (!silent) Dispatcher.BeginInvoke(new Action(delegate
+                    {
+                        MessageBox.Show(this, "Update check failed:\n\n" + error,
+                            "Check for updates", MessageBoxButton.OK, MessageBoxImage.Warning);
+                    }));
+                    return;
+                }
+                if (latest == null)
+                {
+                    if (!silent) Dispatcher.BeginInvoke(new Action(delegate
+                    {
+                        MessageBox.Show(this, "No releases found in " + RepoSlug + ".",
+                            "Check for updates", MessageBoxButton.OK, MessageBoxImage.Information);
+                    }));
+                    return;
+                }
+                if (CompareVersions(latest, AppVersion()) > 0)
+                {
+                    Dispatcher.BeginInvoke(new Action(delegate { DownloadUpdate(latest); }));
+                }
+                else if (!silent)
+                {
+                    Dispatcher.BeginInvoke(new Action(delegate
+                    {
+                        MessageBox.Show(this, "You are running the latest version (" + AppVersion() + ").",
+                            "Check for updates", MessageBoxButton.OK, MessageBoxImage.Information);
+                    }));
+                }
+            });
+        }
+
+        // "/owner/slug/releases/tag/v2.6.33" -> "2.6.33"; "/owner/slug/releases"
+        // (no release yet) -> null. A v1 tag parses too — CompareVersions decides.
+        // instance methods so the headless check's reflection helper can drive them
+        private string ParseLatestLocation(string location)
+        {
+            System.Text.RegularExpressions.Match m = System.Text.RegularExpressions.Regex.Match(
+                location ?? "", "/tag/v?([0-9.]+)$");
+            return m.Success ? m.Groups[1].Value : null;
+        }
+
+        private string FetchLatestTag()
+        {
+            // /releases/latest 302s to /releases/tag/vX.Y.Z (or to /releases
+            // when no release exists). The redirect is not API-rate-limited.
+            System.Net.HttpWebRequest req = (System.Net.HttpWebRequest)System.Net.WebRequest.Create(
+                "https://github.com/" + RepoSlug + "/releases/latest");
+            req.UserAgent = "RdpTabs-Updater";
+            req.AllowAutoRedirect = false;
+            using (System.Net.HttpWebResponse resp = (System.Net.HttpWebResponse)req.GetResponse())
+            {
+                return ParseLatestLocation(resp.Headers["Location"]);
+            }
+        }
+
+        private int CompareVersions(string a, string b)
+        {
+            string[] pa = a.Split('.'), pb = b.Split('.');
+            for (int i = 0; i < Math.Max(pa.Length, pb.Length); i++)
+            {
+                int va = i < pa.Length ? int.Parse(pa[i]) : 0;
+                int vb = i < pb.Length ? int.Parse(pb[i]) : 0;
+                if (va != vb) return va - vb;
+            }
+            return 0;
+        }
+
+        // Runs on the UI thread but moves the work to the pool. Both the silent
+        // startup check and the tray entry funnel here: download first, ask
+        // only when the file is ready.
+        private void DownloadUpdate(string latest)
+        {
+            if (_downloading) return;
+            _downloading = true;
+            string tmp = WinForms.Application.ExecutablePath + ".new";
+            System.Threading.ThreadPool.QueueUserWorkItem(delegate
+            {
+                try
+                {
+                    string url = FetchAssetUrl(latest);
+                    Log.W("downloading update " + latest + " from " + url);
+                    using (System.Net.WebClient wc = new System.Net.WebClient())
+                    {
+                        wc.Headers.Add("User-Agent", "RdpTabs-Updater");
+                        wc.DownloadFile(url, tmp);
+                    }
+                    System.Reflection.AssemblyName.GetAssemblyName(tmp);   // throws on a partial/corrupt file
+                    Log.W("update " + latest + " downloaded, offering restart");
+                    Dispatcher.BeginInvoke(new Action(delegate { OfferRestart(latest); }));
+                }
+                catch (Exception ex)
+                {
+                    Log.W("update download failed: " + ex);   // full text: the WebClient exception message is generic, the inner one is not
+                    Dispatcher.BeginInvoke(new Action(delegate { HandleUpdateFailure(latest, ex); }));
+                    try { System.IO.File.Delete(tmp); } catch { }
+                }
+                finally { _downloading = false; }
+            });
+        }
+
+        private static string FetchAssetUrl(string latest)
+        {
+            return "https://github.com/" + RepoSlug + "/releases/download/v"
+                 + latest + "/RdpTabs.exe";
+        }
+
+        // Runs on the UI thread after a failed download. When the real cause is
+        // a non-writable install directory (elevated-created dirs are often
+        // "modify existing only", which blocks both the .new download file and
+        // the log), offer a one-click elevated repair and retry instead of a
+        // dead-end error; otherwise show the inner message.
+        private void HandleUpdateFailure(string latest, Exception ex)
+        {
+            Exception inner = ex.InnerException ?? ex;
+            if (ExeDirWritable())
+            {
+                MessageBox.Show(this, "Update download failed:\n\n" + inner.Message,
+                    "Update failed", MessageBoxButton.OK, MessageBoxImage.Error);
+                return;
+            }
+            MessageBoxResult r = MessageBox.Show(this,
+                "The install directory is not writable, so the update cannot be saved:\n" +
+                AppDomain.CurrentDomain.BaseDirectory + "\n\n" +
+                "Grant write access now? Windows will ask for admin approval once.",
+                "Update failed", MessageBoxButton.YesNo, MessageBoxImage.Question);
+            if (r != MessageBoxResult.Yes) return;
+            if (!RepairExeDirAcl() || !ExeDirWritable())
+            {
+                MessageBox.Show(this,
+                    "Still not writable — fix the folder permissions manually:\n" +
+                    AppDomain.CurrentDomain.BaseDirectory,
+                    "Update failed", MessageBoxButton.OK, MessageBoxImage.Error);
+                return;
+            }
+            Log.W("exe dir writable after ACL repair, retrying update " + latest);
+            DownloadUpdate(latest);   // _downloading was already reset by the pool thread's finally
+        }
+
+        private static bool ExeDirWritable()
+        {
+            try
+            {
+                string probe = System.IO.Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "write-probe.tmp");
+                using (System.IO.File.Open(probe, System.IO.FileMode.OpenOrCreate, System.IO.FileAccess.Write, System.IO.FileShare.None)) { }
+                try { System.IO.File.Delete(probe); } catch { }
+                return true;
+            }
+            catch { return false; }
+        }
+
+        // Same grant as the manual fix: Users (well-known SID) modify,
+        // inheritable. Requires the user to approve the UAC prompt.
+        private static bool RepairExeDirAcl()
+        {
+            try
+            {
+                string dir = AppDomain.CurrentDomain.BaseDirectory.TrimEnd('\\');
+                string args = "\"" + dir + "\" /grant \"*S-1-5-32-545:(OI)(CI)M\" /T";
+                using (System.Diagnostics.Process p = System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo("icacls.exe", args)
+                {
+                    Verb = "runas",
+                    UseShellExecute = true
+                }))
+                {
+                    if (p == null) return false;
+                    p.WaitForExit();
+                    return p.ExitCode == 0;
+                }
+            }
+            catch (Exception ex)
+            {
+                Log.W("ACL repair failed: " + ex.Message);   // a declined UAC prompt lands here
+                return false;
+            }
+        }
+
+        private void OfferRestart(string latest)
+        {
+            MessageBoxResult r = MessageBox.Show(this,
+                "RdpTabs " + latest + " has been downloaded.\n\nRestart now to apply the update?",
+                "Update ready", MessageBoxButton.YesNo, MessageBoxImage.Question);
+            if (r == MessageBoxResult.Yes) ApplyUpdate();
+        }
+
+        // rename dance: the running exe cannot be overwritten but can be
+        // renamed. Both moves retry briefly (antivirus scanners hold a lock on
+        // a freshly written exe) and roll back if the second move fails -
+        // otherwise the exe disappears from disk entirely (seen once in v1:
+        // move1 ok, move2 threw on an AV lock, the app survived only via the
+        // renamed file and nothing could start it again).
+        private void ApplyUpdate()
+        {
+            string exe = WinForms.Application.ExecutablePath;
+            string bak = exe + ".old";
+            string tmp = exe + ".new";
+            try
+            {
+                if (!System.IO.File.Exists(tmp)) throw new Exception("downloaded file " + tmp + " is gone");
+                if (System.IO.File.Exists(bak)) System.IO.File.Delete(bak);
+                MoveWithRetry(exe, bak);
+                try
+                {
+                    MoveWithRetry(tmp, exe);
+                }
+                catch
+                {
+                    MoveWithRetry(bak, exe);   // roll back: the exe must not vanish
+                    throw;
+                }
+                Log.W("update applied, restarting");
+                System.Diagnostics.Process.Start(exe);
+                _forceExit = true;
+                Close();   // the _forceExit funnel tears the sessions down cleanly
+            }
+            catch (Exception ex)
+            {
+                Log.W("update apply failed: " + ex.Message);
+                MessageBox.Show(this, "Update failed:\n\n" + ex.Message,
+                    "Update failed", MessageBoxButton.OK, MessageBoxImage.Error);
+            }
+        }
+
+        private static void MoveWithRetry(string from, string to)
+        {
+            for (int i = 0; ; i++)
+            {
+                try { System.IO.File.Move(from, to); return; }
+                catch (System.IO.IOException ex)
+                {
+                    if (i >= 5) throw;
+                    Log.W("move retry " + (i + 1) + ": " + ex.Message);
+                    System.Threading.Thread.Sleep(200);
+                }
+            }
+        }
+
+        // At startup: an update downloaded earlier but not applied (the user
+        // chose "not now"). A corrupt leftover fails the assembly read and is
+        // deleted instead of being offered.
+        private void OfferPendingUpdate()
+        {
+            string tmp = WinForms.Application.ExecutablePath + ".new";
+            try
+            {
+                if (!System.IO.File.Exists(tmp)) return;
+                System.Reflection.AssemblyName.GetAssemblyName(tmp);
+            }
+            catch
+            {
+                try { System.IO.File.Delete(tmp); } catch { }
+                return;
+            }
+            MessageBoxResult r = MessageBox.Show(this,
+                "A downloaded update is waiting to be applied.\n\nRestart now to apply it?",
+                "Update ready", MessageBoxButton.YesNo, MessageBoxImage.Question);
+            if (r == MessageBoxResult.Yes) ApplyUpdate();
         }
 
         // ---- lost-connection state (v2 0.6.25) ----
