@@ -11,6 +11,10 @@ permissions:
 
 jobs:
   build:
+    # v2.* tags are baselines only for now: the v2 WPF shell lives under v2/
+    # with no release pipeline yet, while the root RdpTabs.cs is still the v1
+    # source - an unguarded release would publish a stale v1 binary as v2.x.
+    if: ${{ !startsWith(github.ref_name, 'v2') }}
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
