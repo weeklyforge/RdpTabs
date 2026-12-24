@@ -726,6 +726,26 @@ namespace RdpTabsV2
                 Assert(l2.LatencyMs == -1, "the background session's frozen value is cleared too");
             });
 
+            Section("16 update-check helpers", delegate
+            {
+                // pure parts of the self-updater (network paths stay out of
+                // the headless check; the CI job pins the rest)
+                Assert((int)Call(w, "CompareVersions", "2.6.34", "2.6.33") > 0,
+                    "CompareVersions orders patch bumps");
+                Assert((int)Call(w, "CompareVersions", "1.0.19", "2.6.33") < 0,
+                    "a v1 tag compares lower (the v1->v2 migration path)");
+                Assert((int)Call(w, "CompareVersions", "2.6.33", "2.6.33") == 0,
+                    "equal versions compare zero");
+                Assert((int)Call(w, "CompareVersions", "2.7", "2.6.99") > 0,
+                    "missing segments pad with zeros");
+                Assert((string)Call(w, "ParseLatestLocation", "/weeklyforge/RdpTabs/releases/tag/v2.6.33") == "2.6.33",
+                    "the redirect Location parses to the bare version");
+                Assert((string)Call(w, "ParseLatestLocation", "/weeklyforge/RdpTabs/releases/tag/v1.0.19") == "1.0.19",
+                    "a v1 tag still parses (the compare decides)");
+                Assert(Call(w, "ParseLatestLocation", "/weeklyforge/RdpTabs/releases") == null,
+                    "no release yet parses to null");
+            });
+
             try { Snapshot(w, root, System.IO.Path.Combine(dir, "header.png")); }
             catch (Exception ex) { Console.WriteLine("snapshot skipped: " + ex.Message); }
 
